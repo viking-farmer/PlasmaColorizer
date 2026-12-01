@@ -29,11 +29,14 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] Daemon applies refresh running Conkys and re-render configs; Preview no longer restarts Conky
 - [x] `_clear_swatches()` no longer wipes pinned colours when no palette is loaded
 
-## Step 4 — Live panel updates without restarting plasmashell
+## Step 4 — Live panel updates without restarting plasmashell (branch `fix/settings-sync-and-detection`)
 
-- [ ] Test dropping the `colors` file from the PlasmaColorizer desktop theme so the panel follows the live system scheme (no `plasma-apply-desktoptheme` / restart needed)
-- [ ] Check whether `AccentColor` in kdeglobals makes `plasma-apply-colorscheme` re-tint selection and clobber component overrides
-- [ ] Move `notify_kde_palette_change`, `restart_plasmashell`, Conky refresh off the UI thread
+- [x] PlasmaColorizer Plasma Style no longer ships a `colors` file (stale one deleted) so the shell follows the system scheme live, like stock Breeze — confirmed live on Plasma 6.7.5 (panel repaints without a restart)
+- [x] Confirmed in a sandbox: `AccentColor` in kdeglobals makes `plasma-apply-colorscheme` overwrite selection / focus / link colours in every group → no longer written (and removed); `setAccentColor` DBus call dropped
+- [x] Post-apply refresh (`plasma-apply-colorscheme`, KWin, optional plasmashell restart, Conky) runs on the worker thread; DBus calls there use `gdbus` instead of dbus-python
+- [x] Success / failure dialogs no longer recommend `kquitapp6 plasmashell` (the code itself warns it can leave Plasma dead)
+- [x] "Restart Plasma shell afterward" is no longer needed for colours (default already off; uncheck it in the UI if it is on)
+- [ ] Later (step 6): remove or move the restart option to a Troubleshooting tab
 
 ## Step 5 — Terminals / Dolphin / Conky
 

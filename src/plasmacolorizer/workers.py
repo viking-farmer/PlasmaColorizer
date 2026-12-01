@@ -1,10 +1,10 @@
 """Background workers for CPU-heavy image / palette tasks.
 
-This module deliberately avoids touching DBus.  ``dbus-python`` does not
-behave well when called from arbitrary Python threads (it can deadlock
-indefinitely on the session bus), so all DBus calls are performed on the
-main thread by ``ui.main_window`` either before the worker starts (to
-resolve the wallpaper) or after it finishes (to notify running apps).
+This module deliberately avoids ``dbus-python``: it does not behave well
+when called from arbitrary Python threads (it can deadlock indefinitely on
+the session bus). Wallpaper resolution stays on the main thread; the
+post-apply refresh below only uses subprocesses (``plasma-apply-colorscheme``,
+``gdbus``, ``systemctl``), which are thread-safe.
 
 Only deterministic, thread-safe work runs here:
 
@@ -47,6 +47,70 @@ class WorkerResult:
     dolphin_note: str = ""
     #: Generated palette before manual swatch pins (``palette`` = what was written).
     base_palette: MaterialPalette | None = None
+    # Post-apply refresh (run on the worker thread so the window never freezes).
+    notify_ok: bool = False
+    notify_msg: str = ""
+    restart_requested: bool = False
+    restarted: bool = False
+    restart_msg: str = ""
+    conky_msgs: tuple[str, ...] = ()
+
+
+@dataclass
+class PostApplyOutcome:
+    notify_ok: bool
+    notify_msg: str
+    restart_requested: bool
+    restarted: bool
+    restart_msg: str
+    conky_msgs: tuple[str, ...]
+
+
+def run_post_apply(
+    palette: MaterialPalette,
+    choices: SchemeApplyChoices | None,
+    *,
+    restart_plasma: bool,
+    emit,
+) -> PostApplyOutcome:
+    """Refresh the live session after the scheme is on disk (thread-safe)."""
+    emit("Refreshing KDE: plasma-apply-colorscheme + KWin…")
+    notify_ok, notify_msg = plasma_scheme.notify_kde_palette_change(palette, choices=choices)
+    emit(notify_msg)
+    restarted = False
+    restart_msg = ""
+    if restart_plasma:
+        emit("Restarting plasmashell (full panel / launcher reload)…")
+        restarted, restart_msg = plasma_scheme.restart_plasmashell()
+        emit(restart_msg)
+    conky_msgs: list[str] = []
+    try:
+        from plasmacolorizer.conky.presets import refresh_running_presets
+
+        conky_msgs = refresh_running_presets(palette)
+        for msg in conky_msgs:
+            emit(msg)
+    except Exception as exc:  # noqa: BLE001 — Conky must never break an apply
+        emit(f"Conky refresh failed: {exc}")
+    return PostApplyOutcome(
+        notify_ok=notify_ok,
+        notify_msg=notify_msg,
+        restart_requested=restart_plasma,
+        restarted=restarted,
+        restart_msg=restart_msg,
+        conky_msgs=tuple(conky_msgs),
+    )
+
+
+def _post_fields(post: PostApplyOutcome) -> dict:
+    return {
+        "notify_ok": post.notify_ok,
+        "notify_msg": post.notify_msg,
+        "restart_requested": post.restart_requested,
+        "restarted": post.restarted,
+        "restart_msg": post.restart_msg,
+        "conky_msgs": post.conky_msgs,
+    }
 
 
 def compute_material_palette_from_wallpaper(
@@ -156,11 +220,13 @@ class ApplyPaletteWorker(QObject):
         choices: SchemeApplyChoices | None,
         app_settings: AppSettings | None = None,
         base_palette: MaterialPalette | None = None,
+        restart_plasma: bool = False,
     ) -> None:
         super().__init__()
         self._src = src_path
         self._palette = palette
         self._base_palette = base_palette
+        self._restart_plasma = restart_plasma
         self._choices = choices
         self._app_settings = app_settings
         self._log = get_logger()
@@ -205,6 +271,10 @@ class ApplyPaletteWorker(QObject):
                 self._emit(f"Dolphin theming: {disk.dolphin_error}")
             elif disk.dolphin_note:
                 self._emit(f"Dolphin: {disk.dolphin_note}")
+            post = run_post_apply(
+                self._palette, self._choices,
+                restart_plasma=self._restart_plasma, emit=self._emit,
+            )
             self._emit("Apply finished.")
             self.finished.emit(WorkerResult(
                 src=self._src,
@@ -218,6 +288,7 @@ class ApplyPaletteWorker(QObject):
                 konsole_error=disk.konsole_error,
                 dolphin_error=disk.dolphin_error,
                 dolphin_note=disk.dolphin_note,
+                **_post_fields(post),
             ))
         except Exception as exc:  # noqa: BLE001
             log.exception("ApplyPaletteWorker raised")
@@ -243,6 +314,7 @@ class GenerateSchemeWorker(QObject):
         choices: SchemeApplyChoices | None = None,
         swatch_overrides: dict[str, tuple[int, int, int]] | None = None,
         app_settings: AppSettings | None = None,
+        restart_plasma: bool = False,
     ) -> None:
         super().__init__()
         self._src_path = src_path
@@ -252,6 +324,7 @@ class GenerateSchemeWorker(QObject):
         self._quality = quality
         self._choices = choices
         self._swatch_overrides = dict(swatch_overrides) if swatch_overrides else {}
+        self._restart_plasma = restart_plasma
         self._app_settings = app_settings
         self._log = get_logger()
 
@@ -321,6 +394,10 @@ class GenerateSchemeWorker(QObject):
                 self._emit(f"Dolphin theming: {disk.dolphin_error}")
             elif disk.dolphin_note:
                 self._emit(f"Dolphin: {disk.dolphin_note}")
+            post = run_post_apply(
+                mpl, self._choices,
+                restart_plasma=self._restart_plasma, emit=self._emit,
+            )
             self._emit("Worker finished")
             self.finished.emit(WorkerResult(
                 src=self._src_path,
@@ -334,6 +411,7 @@ class GenerateSchemeWorker(QObject):
                 konsole_error=disk.konsole_error,
                 dolphin_error=disk.dolphin_error,
                 dolphin_note=disk.dolphin_note,
+                **_post_fields(post),
             ))
 
         except Exception as exc:  # noqa: BLE001

@@ -4,18 +4,17 @@ Applying is done by:
   1. writing the ``.colors`` file to ``~/.local/share/color-schemes/``
   2. writing the same color sections (and ``[General]`` keys) directly into
      ``~/.config/kdeglobals``, including ``ColorSchemeHash`` (SHA-1 of the
-     scheme file) and disabling ``accentColorFromWallpaper`` so Plasma does
-     not keep overriding accents from the wallpaper.
+     scheme file). ``AccentColor`` is removed and ``accentColorFromWallpaper``
+     disabled: either would make Plasma re-tint the scheme's accents.
   3. installing a **Plasma desktop theme** under
-     ``~/.local/share/plasma/desktoptheme/PlasmaColorizer/`` (a ``colors`` file
-     plus ``metadata.json`` and a small ``plasmarc`` with ``FallbackTheme``)
-     and setting ``~/.config/plasmarc`` ``[Theme] name=PlasmaColorizer``, so the
-     shell (panel, Kickoff, widgets) reads the same palette — see KDE docs on
-     Plasma Styles.
-  4. calling ``plasma-apply-colorscheme`` (with a reload stub) so Qt apps and Breeze
-     decorations pick up ``Colors:View`` / ``Colors:Header``, then
-     ``org.kde.KWin.reconfigure`` and ``org.kde.PlasmaShell.refreshCurrentShell``
-     on the session bus (Plasma 6 does not ship ``org.kde.KGlobalSettings``).
+     ``~/.local/share/plasma/desktoptheme/PlasmaColorizer/`` (``metadata.json``
+     plus a small ``plasmarc`` with ``FallbackTheme``, and deliberately *no*
+     ``colors`` file) and setting ``~/.config/plasmarc`` ``[Theme]
+     name=PlasmaColorizer``. A Style without ``colors`` follows the system
+     scheme, so the shell (panel, Kickoff, widgets) repaints live.
+  4. calling ``plasma-apply-colorscheme`` (with a reload stub) so Qt apps,
+     Breeze decorations and the Plasma shell pick up the new scheme, then
+     ``org.kde.KWin.reconfigure`` on the session bus.
 """
 
 from __future__ import annotations
@@ -45,7 +44,7 @@ from plasmacolorizer.core.dolphin_prefs import (
     patch_dolphin_follow_system_colorscheme,
 )
 from plasmacolorizer.core.konsole_scheme import konsole_cohesion_warnings
-from plasmacolorizer.core.palette import MaterialPalette, rgb_to_hex, rgb_tuple_to_argb_u
+from plasmacolorizer.core.palette import MaterialPalette, rgb_to_hex
 from plasmacolorizer.core.terminals import apply_terminal_theme
 
 _MATERIAL_NAMES = frozenset(COLOR_NAMES)
@@ -947,10 +946,14 @@ def write_plasma_desktop_theme(
     root = plasma_desktop_theme_dir()
     root.mkdir(parents=True, exist_ok=True)
     fallback = fallback_theme_id or resolve_fallback_desktop_theme()
-    (root / "colors").write_text(
-        render_colors_file(pal, choices=choices, component_overrides=component_overrides),
-        encoding="utf-8",
-    )
+    # No ``colors`` file on purpose. A Plasma Style without one (like stock
+    # Breeze) follows the system colour scheme from kdeglobals and repaints
+    # live when ``plasma-apply-colorscheme`` runs. A fixed ``colors`` file is
+    # cached by plasmashell and only reloads on a Style switch or a shell
+    # restart — which is why panel / Kickoff colours used to lag.
+    # The palette, choices and overrides all reach kdeglobals via the scheme.
+    del pal, choices, component_overrides
+    (root / "colors").unlink(missing_ok=True)
 
     meta = {
         "KPlugin": {
@@ -1241,6 +1244,21 @@ def _set_general_kv(text: str, key: str, value: str) -> str:
     return text + f"[General]\n{new_line}"
 
 
+def _remove_general_key(text: str, key: str) -> str:
+    """Drop ``key=…`` lines from ``[General]`` (no-op when absent)."""
+    out: list[str] = []
+    in_general = False
+    prefix = f"{key}="
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_general = stripped == "[General]"
+        elif in_general and stripped.startswith(prefix):
+            continue
+        out.append(line)
+    return "".join(out)
+
+
 def apply_to_kdeglobals(
     pal: MaterialPalette,
     choices: SchemeApplyChoices | None = None,
@@ -1261,8 +1279,12 @@ def apply_to_kdeglobals(
         digest = hashlib.sha1(scheme_path.read_bytes()).hexdigest()
         text = _set_general_kv(text, "ColorSchemeHash", digest)
 
-    pri = pal.colors[ch.accent]
-    text = _set_general_kv(text, "AccentColor", f"{pri[0]},{pri[1]},{pri[2]}")
+    # No AccentColor: when it is set, plasma-apply-colorscheme re-tints every
+    # group's DecorationFocus / ForegroundActive / ForegroundLink and the
+    # Selection background from it, overwriting the scheme's own mapping
+    # (links choice, selection / focus component overrides). Without it KDE
+    # takes the accent from the scheme itself, which is exactly our palette.
+    text = _remove_general_key(text, "AccentColor")
     text = _set_general_kv(text, "accentColorFromWallpaper", "false")
 
     for section_name, rows in sections.items():
@@ -1567,7 +1589,9 @@ def notify_kde_palette_change(
     Safe default (``aggressive_shell_refresh=False``):
       * ``plasma-apply-colorscheme`` (Qt apps / Breeze)
       * ``KWin.reconfigure``
-      * ``plasmashell.accentColor.setAccentColor``
+
+    ``plasmashell.accentColor.setAccentColor`` is deliberately not called: it is
+    Plasma's accent-from-wallpaper hook and would write ``AccentColor`` back.
 
     Explicitly **skipped** by default because they have exited plasmashell
     cleanly on Plasma 6 (``--no-respawn``) on this machine:
@@ -1578,8 +1602,7 @@ def notify_kde_palette_change(
     Pass ``aggressive_shell_refresh=True`` only when the user opts into a full
     shell refresh (and preferably with ``restart_plasma_after_apply``).
     """
-    del timeout  # API compat; calls are synchronous and expected to be fast
-    ch = normalize_scheme_apply_choices(choices)
+    del timeout, pal, choices  # API compat; the scheme on disk carries the colours
     parts: list[str] = []
     ok_any = False
 
@@ -1599,44 +1622,21 @@ def notify_kde_palette_change(
     else:
         parts.append("plasma-apply-desktoptheme skipped (safe mode)")
 
-    try:
-        import dbus  # type: ignore
-
-        bus = dbus.SessionBus()
-    except Exception as exc:  # noqa: BLE001
-        parts.append(f"DBus session bus unavailable: {exc}")
-        return ok_any, "; ".join(parts)
-
-    try:
-        kwin = bus.get_object("org.kde.KWin", "/KWin")
-        dbus.Interface(kwin, "org.kde.KWin").reconfigure()
-        parts.append("KWin.reconfigure OK")
-        ok_any = True
-    except Exception as exc:  # noqa: BLE001
-        parts.append(f"KWin.reconfigure: {exc}")
+    kw_ok, kw_out = _gdbus_call("org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure")
+    parts.append("KWin.reconfigure OK" if kw_ok else f"KWin.reconfigure: {kw_out}")
+    ok_any = ok_any or kw_ok
 
     if aggressive_shell_refresh and plasmashell_dbus_ready():
-        try:
-            shell = bus.get_object("org.kde.plasmashell", "/PlasmaShell")
-            dbus.Interface(shell, "org.kde.PlasmaShell").refreshCurrentShell()
-            parts.append("PlasmaShell.refreshCurrentShell OK")
-            ok_any = True
-        except Exception as exc:  # noqa: BLE001
-            parts.append(f"PlasmaShell.refreshCurrentShell: {exc}")
+        sh_ok, sh_out = _gdbus_call(
+            "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.refreshCurrentShell",
+        )
+        parts.append(
+            "PlasmaShell.refreshCurrentShell OK" if sh_ok
+            else f"PlasmaShell.refreshCurrentShell: {sh_out}"
+        )
+        ok_any = ok_any or sh_ok
     else:
         parts.append("PlasmaShell.refreshCurrentShell skipped (safe mode)")
-
-    if plasmashell_dbus_ready():
-        try:
-            argb = rgb_tuple_to_argb_u(pal.colors[ch.accent])
-            ac = bus.get_object("org.kde.plasmashell.accentColor", "/AccentColor")
-            dbus.Interface(ac, "org.kde.plasmashell.accentColor").setAccentColor(dbus.UInt32(argb))
-            parts.append("plasmashell.accentColor.setAccentColor OK")
-            ok_any = True
-        except Exception as exc:  # noqa: BLE001
-            parts.append(f"plasmashell.accentColor.setAccentColor: {exc}")
-    else:
-        parts.append("accentColor skipped (plasmashell not ready)")
 
     return ok_any, "; ".join(parts)
 
@@ -1654,19 +1654,38 @@ def plasmashell_process_running() -> bool:
         return False
 
 
-def plasmashell_dbus_ready() -> bool:
-    """True when ``org.kde.plasmashell`` answers on the session bus."""
-    try:
-        import dbus  # type: ignore
+def _gdbus_call(
+    dest: str, path: str, method: str, *args: str, timeout_s: float = 5.0,
+) -> tuple[bool, str]:
+    """Call a session-bus method through the ``gdbus`` CLI.
 
-        bus = dbus.SessionBus()
-        names = [str(n) for n in (bus.list_names() or [])]
-        if "org.kde.plasmashell" not in names:
-            return False
-        bus.get_object("org.kde.plasmashell", "/PlasmaShell")
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    Used instead of dbus-python for everything that runs after an apply, so it
+    is safe from worker threads (dbus-python's shared connection is not).
+    """
+    exe = shutil.which("gdbus")
+    if not exe:
+        return False, "gdbus not found in PATH"
+    cmd = [
+        exe, "call", "--session", "--dest", dest, "--object-path", path,
+        "--method", method, "--timeout", str(max(1, int(timeout_s))), *args,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 2)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    if proc.returncode == 0:
+        return True, proc.stdout.strip()
+    return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200]
+
+
+def plasmashell_dbus_ready() -> bool:
+    """True when ``org.kde.plasmashell`` owns its name on the session bus."""
+    ok, out = _gdbus_call(
+        "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.NameHasOwner", "org.kde.plasmashell",
+        timeout_s=2.0,
+    )
+    return ok and "true" in out
 
 
 def _wait_for_plasmashell(*, timeout_s: float) -> bool:

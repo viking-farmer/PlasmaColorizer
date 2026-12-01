@@ -1302,6 +1302,7 @@ class MainWindow(QMainWindow):
             choices=self._scheme_choices(),
             app_settings=self._app_settings_from_ui(),
             base_palette=self._last_palette,
+            restart_plasma=self._restart_plasma.isChecked(),
         )
         self._thread = thread
         self._worker = worker
@@ -1360,6 +1361,7 @@ class MainWindow(QMainWindow):
             choices=self._scheme_choices(),
             swatch_overrides=dict(self._swatch_overrides),
             app_settings=self._app_settings_from_ui(),
+            restart_plasma=self._restart_plasma.isChecked(),
         )
         # CRITICAL: keep strong references to BOTH thread and worker. Without
         # self._worker, the local `worker` is garbage-collected the moment
@@ -1399,7 +1401,6 @@ class MainWindow(QMainWindow):
         self._update_component_color_swatches()
         pri = result.palette.colors.get("primary", (0, 0, 0))
         self._append_log(f"Palette ready: primary={rgb_to_hex(pri)}, dark={result.palette.is_dark}")
-        self._refresh_running_conkys()
 
         if not result.apply_ok:
             self._append_log(f"Apply error: {result.apply_error}")
@@ -1422,33 +1423,18 @@ class MainWindow(QMainWindow):
         elif getattr(result, "dolphin_note", ""):
             self._append_log(f"Dolphin: {result.dolphin_note}")
 
-        # kdeglobals write succeeded; push palette to KWin, shell, and global accent (main thread).
+        # The live refresh (plasma-apply-colorscheme, KWin, optional plasmashell
+        # restart, Conky) already ran on the worker thread; its lines are in the log.
         app = self._app_settings_from_ui()
         for note in plasma_scheme.collect_apply_diagnostics(app):
             self._append_log(f"Note: {note}")
-        self._append_log(
-            "Soft-refresh: plasma-apply-colorscheme + KWin + accent "
-            "(desktoptheme / refreshCurrentShell skipped — safe mode)…"
-        )
-        notify_ok, notify_msg = plasma_scheme.notify_kde_palette_change(
-            result.palette,
-            timeout=2.0,
-            choices=result.choices,
-        )
-        self._append_log(notify_msg)
-
-        restarted = False
-        if self._restart_plasma.isChecked():
-            self._append_log("Restarting plasmashell (full panel / launcher reload)…")
-            rs_ok, rs_msg = plasma_scheme.restart_plasmashell()
-            self._append_log(rs_msg)
-            restarted = rs_ok
-            if not rs_ok:
-                self._append_log(
-                    "WARN: plasmashell restart failed — run: "
-                    "systemctl --user start plasma-plasmashell.service"
-                    "  or: plasmacolorizer-recover"
-                )
+        if result.restart_requested and not result.restarted:
+            self._append_log(
+                "WARN: plasmashell restart failed — run: "
+                "systemctl --user start plasma-plasmashell.service"
+                "  or: plasmacolorizer-recover"
+            )
+        self._refresh_conky_status_labels()
 
         self._save_app_settings_from_ui()
         try:
@@ -1462,41 +1448,22 @@ class MainWindow(QMainWindow):
 
         if self._suppress_apply_dialogs:
             self._suppress_apply_dialogs = False
-            if notify_ok:
+            if result.notify_ok:
                 self._append_log("[auto] Palette re-applied for new wallpaper.")
             return
 
-        if notify_ok and restarted:
-            QMessageBox.information(
-                self,
-                "PlasmaColorizer",
-                "Color scheme applied, global accent updated, and Plasma shell was restarted.\n\n"
-                "The task bar and launcher should now follow the new palette.",
-            )
-        elif notify_ok:
-            QMessageBox.information(
-                self,
-                "PlasmaColorizer",
-                "Color scheme applied and the global Plasma accent was updated.\n\n"
-                "If the task bar or Kickoff still look unchanged, enable "
-                "\"Restart Plasma shell afterward\" and run again (or run manually:\n"
-                "  kquitapp6 plasmashell && kstart plasmashell\n).",
-            )
-        elif restarted:
-            QMessageBox.information(
-                self,
-                "PlasmaColorizer",
-                "Colors were saved to kdeglobals and plasmashell was restarted.\n\n"
-                "Some DBus refresh steps failed; check the log for details.",
-            )
+        if result.notify_ok:
+            msg = "Color scheme applied. Apps, title bars, the panel and the launcher follow it live."
+            if result.restarted:
+                msg += "\n\nPlasma shell was also restarted."
+            QMessageBox.information(self, "PlasmaColorizer", msg)
         else:
-            QMessageBox.information(
+            QMessageBox.warning(
                 self,
                 "PlasmaColorizer",
-                f"Colors saved to:\n{result.kdeglobals_path}\n\n"
-                "DBus refresh and shell restart did not all succeed — see the log.\n\n"
-                "You can try manually:\n"
-                "  kquitapp6 plasmashell && kstart plasmashell",
+                f"Colors were saved to:\n{result.kdeglobals_path}\n\n"
+                "But the live refresh did not succeed — see the Log tab.\n"
+                "Logging out and back in will load the new colours.",
             )
 
     def _on_worker_failed(self, message: str) -> None:
