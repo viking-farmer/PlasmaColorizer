@@ -96,37 +96,6 @@ _WMO_LABEL: dict[int, str] = {
     99: "Thunderstorm",
 }
 
-# WMO weather codes → emoji (https://open-meteo.com/en/docs)
-_WMO_EMOJI: dict[int, str] = {
-    0: "☀️",
-    1: "🌤️",
-    2: "⛅",
-    3: "☁️",
-    45: "🌫️",
-    48: "🌫️",
-    51: "🌦️",
-    53: "🌦️",
-    55: "🌦️",
-    61: "🌧️",
-    63: "🌧️",
-    65: "🌧️",
-    71: "❄️",
-    73: "❄️",
-    75: "❄️",
-    80: "🌧️",
-    81: "🌧️",
-    82: "🌧️",
-    95: "⛈️",
-    96: "⛈️",
-    99: "⛈️",
-}
-
-
-def _weather_emoji(code_i: int | None) -> str:
-    if code_i is None:
-        return "🌡️"
-    return _WMO_EMOJI.get(code_i, "🌤️")
-
 
 def _merge_headers(extra: dict[str, str] | None) -> dict[str, str]:
     h = {"User-Agent": _DEFAULT_UA}
@@ -295,15 +264,15 @@ def fetch_weather_line() -> str:
     except (TypeError, ValueError):
         code_i = None
     label = _WMO_LABEL.get(code_i, "—") if code_i is not None else "—"
-    emoji = _weather_emoji(code_i)
     deg = "°F" if use_f else "°C"
     try:
         t = float(temp) if temp is not None else float("nan")
     except (TypeError, ValueError):
         t = float("nan")
     if t != t:  # NaN
-        return f"{emoji}  {label}"
-    return f"{emoji}  {t:.0f}{deg}  {label}"
+        return label
+    # No emoji: Conky's Xft text rendering shows colour-emoji glyphs as blanks.
+    return f"{t:.0f}{deg}  {label}"
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from plasmacolorizer.conky import fetch
 from plasmacolorizer.conky.fetch import GeocodeHit
 from plasmacolorizer.conky.settings_store import ConkySettings
@@ -73,7 +75,7 @@ def test_fetch_weather_line_success() -> None:
     assert "12" in line
     assert "Overcast" in line
     assert "°C" in line
-    assert "☁️" in line
+    assert "☁️" not in line
 
 
 def test_fetch_weather_line_fahrenheit() -> None:
@@ -90,7 +92,7 @@ def test_fetch_weather_line_fahrenheit() -> None:
             line = fetch.fetch_weather_line()
     assert "72" in line
     assert "°F" in line
-    assert "☀️" in line
+    assert "☀️" not in line
 
 
 def test_fetch_weather_line_by_city_geocodes_then_forecast() -> None:
@@ -117,7 +119,7 @@ def test_fetch_weather_line_by_city_geocodes_then_forecast() -> None:
     assert "5" in line
     assert "Clear" in line
     assert "°C" in line
-    assert "☀️" in line
+    assert "☀️" not in line
 
 
 def test_fetch_weather_line_city_geocode_miss() -> None:
@@ -172,3 +174,18 @@ def test_main_esv_cli(capsys) -> None:
     assert code == 0
     out = capsys.readouterr().out
     assert len(out) > 0
+
+
+def test_weather_line_is_plain_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    from plasmacolorizer.conky import fetch
+    from plasmacolorizer.conky.settings_store import ConkySettings
+
+    s = ConkySettings(weather_lat=41.5, weather_lon=-81.7, weather_fahrenheit=True)
+    monkeypatch.setattr(fetch, "load_conky_settings", lambda: s)
+    monkeypatch.setattr(
+        fetch, "_http_get_json",
+        lambda *_a, **_k: {"current": {"temperature_2m": 36.6, "weather_code": 3}},
+    )
+    line = fetch.fetch_weather_line()
+    assert line == "37°F  Overcast"
+    assert line.isprintable() and all(ord(ch) < 0x2000 for ch in line)  # no emoji

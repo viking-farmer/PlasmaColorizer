@@ -82,4 +82,4 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] "Invisible panels" diagnosed: Konveyor (scrolling tiler) keeps the focused column at ~full screen, so keep-below panels are always covered; they show on an empty desktop. User chose to keep panels below windows (2026-11-30)
 - [x] Shortcuts widget: two sets — **Plasma (KDE)** (`conky_shortcuts`) and **Konveyor** (`conky_shortcuts_konveyor`, 18 everyday binds) — with a "Show on panel" quick switch on the Conky tab; switching saves and refreshes a running Shortcuts panel; Reset only resets the selected set; unsaved edits survive switching. Shortcuts panel widened 260 → 300 px
 - [x] Tables (shortcut editor) were unstyled — light text on white; now dark like the rest of the app
-- [ ] Weather line starts with an emoji — confirm it renders in Conky (Xft colour-emoji support varies)
+- [x] Weather emoji didn't render in Conky (confirmed by user) → plain text, e.g. "37°F  Overcast"
