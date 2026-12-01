@@ -36,7 +36,7 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] Post-apply refresh (`plasma-apply-colorscheme`, KWin, optional plasmashell restart, Conky) runs on the worker thread; DBus calls there use `gdbus` instead of dbus-python
 - [x] Success / failure dialogs no longer recommend `kquitapp6 plasmashell` (the code itself warns it can leave Plasma dead)
 - [x] "Restart Plasma shell afterward" is no longer needed for colours (default already off; uncheck it in the UI if it is on)
-- [ ] Later (step 6): remove or move the restart option to a Troubleshooting tab
+- [x] Restart option moved to the Troubleshooting tab (step 6)
 
 ## Step 5 — Terminals / Dolphin / Conky (branch `fix/settings-sync-and-detection`)
 
