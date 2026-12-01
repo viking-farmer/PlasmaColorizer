@@ -34,6 +34,7 @@ def test_load_preset_template_shortcuts() -> None:
 
 def test_render_preset_substitutes_hex(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(presets, "conky_version", lambda: (1, 24, 2))
     pal = _minimal_palette()
     out = presets.render_preset("shortcuts", pal)
     assert out.is_file()
@@ -43,18 +44,18 @@ def test_render_preset_substitutes_hex(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert "{{python_exec}}" not in body
     assert "{{theme_font_body}}" not in body
     assert "{{theme_title_open}}" not in body
-    assert "own_window_transparent = false" in body
-    assert "own_window_colour =" in body
-    assert "0f0f14" in body  # pure surface color (transparency comes from ARGB alpha)
-    assert "own_window_argb_visual = true" in body
+    # Conky ≥ 1.22: background alpha lives in own_window_colour (#AARRGGBB);
+    # the removed / deprecated ARGB keys must not be written.
+    assert "own_window_colour = '#bf0f0f14'" in body  # default opacity 0.75 → 0xbf
+    assert "own_window_argb" not in body
+    assert "own_window_transparent" not in body
+    assert "{{" not in body
     # Use ``normal`` + ``below`` by default so panels stay visible on Plasma Wayland
     # (``desktop``-type windows sit under plasmashell's wallpaper surface).
     assert "own_window_type = 'normal'" in body
     assert "below" in body
     assert "out_to_x = true" in body
     assert "out_to_wayland = false" in body
-    # Default opacity 0.75 → alpha = 191. Slider position is (1 - opacity).
-    assert "own_window_argb_value = 191" in body
     assert "own_window_class = 'PlasmaColorizerConky'" in body
     assert "alignment = 'top_right'" in body
     # default theme = Material Minimal: sans:size=10 body font and hr-1 divider.
@@ -110,23 +111,54 @@ def test_render_system_preset_bar(monkeypatch: pytest.MonkeyPatch, tmp_path) -> 
     assert "minimum_width = 280" in body
 
 
-def test_build_render_context_panel_opacity(
-    monkeypatch: pytest.MonkeyPatch, tmp_path,
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    save_conky_settings(ConkySettings(conky_panel_opacity=1.0))
-    ctx = presets.build_render_context(_minimal_palette())
-    assert ctx["panel_bg_hex6"] == "0f0f14"  # pure surface
-    assert ctx["conky_window_alpha"] == "255"
+def test_window_background_modern_conky(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(presets, "conky_version", lambda: (1, 24, 2))
+    assert presets.window_background_lines((15, 15, 20), 1.0) == "    own_window_colour = '#ff0f0f14',"
+    assert presets.window_background_lines((15, 15, 20), 0.0) == "    own_window_colour = '#000f0f14',"
 
 
-def test_build_render_context_full_transparency(
-    monkeypatch: pytest.MonkeyPatch, tmp_path,
-) -> None:
+def test_window_background_legacy_conky(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(presets, "conky_version", lambda: (1, 19, 6))
+    lines = presets.window_background_lines((15, 15, 20), 0.5)
+    assert "own_window_colour = '0f0f14'" in lines
+    assert "own_window_argb_visual = true" in lines
+    assert "own_window_argb_value = 128" in lines
+
+
+def test_modern_conky_skips_whole_window_opacity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(presets, "conky_version", lambda: (1, 24, 2))
+    monkeypatch.setattr(
+        presets, "_apply_window_opacity",
+        lambda *_a, **_k: pytest.fail("whole-window opacity also fades the text"),
+    )
+    monkeypatch.setattr(presets, "is_preset_running", lambda _p: True)
+    presets.apply_panel_opacity_to_running(0.5)
+
+
+def test_network_section_uses_real_interfaces(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    net = tmp_path / "net"
+    for name, kind in (
+        ("lo", None), ("docker0", None), ("veth12", None),
+        ("wlp0s20f3", "wireless"), ("enp3s0", "device"),
+    ):
+        (net / name).mkdir(parents=True)
+        if kind:
+            (net / name / kind).mkdir()
+    real_path = presets.Path
+    monkeypatch.setattr(
+        presets, "Path",
+        lambda *a: net if a == ("/sys/class/net",) else real_path(*a),
+    )
+    assert presets.network_interfaces() == [("wlp0s20f3", "Wi-Fi"), ("enp3s0", "Ethernet")]
+    body = presets._net_body()
+    assert "${if_up wlp0s20f3}${color3}Wi-Fi" in body and "${downspeed enp3s0}" in body
+    assert "wlo1" not in body and "docker0" not in body
+
+
+def test_system_preset_has_no_hardcoded_interfaces(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    save_conky_settings(ConkySettings(conky_panel_opacity=0.0))
-    ctx = presets.build_render_context(_minimal_palette())
-    assert ctx["conky_window_alpha"] == "0"
+    raw = presets.load_preset_template("system")
+    assert "wlo1" not in raw and "{{net_body}}" in raw
 
 
 def test_opacity_to_cardinal_endpoints_and_midpoint() -> None:
@@ -153,11 +185,6 @@ def test_apply_window_opacity_noop_without_xprop(
 
     monkeypatch.setattr(presets.subprocess, "run", _boom)
     presets._apply_window_opacity("PlasmaColorizer_test", 0.5)
-
-
-def test_blend_panel_opacity_mid_and_zero() -> None:
-    assert presets._blend_panel_opacity((15, 15, 20), is_dark=True, opacity=0.75) == (19, 19, 24)
-    assert presets._blend_panel_opacity((15, 15, 20), is_dark=True, opacity=0.0) == (30, 30, 36)
 
 
 def test_theme_overrides_system_widget_style(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -298,3 +325,28 @@ def test_shortcuts_missing_key_falls_back_to_defaults(
     path.write_text('{"conky_theme_id": "material"}', encoding="utf-8")
     loaded = load_conky_settings()
     assert loaded.conky_shortcuts == default_conky_shortcuts()
+
+
+def test_pin_script_loads_runs_and_unloads(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from plasmacolorizer.core import dbus_cli
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls: list[tuple[str, str]] = []
+
+    def fake(dest, path, method, *args, **_k):  # noqa: ANN001, ANN002, ANN003
+        calls.append((path, method.rsplit(".", 1)[-1]))
+        if method.endswith(".loadScript"):
+            assert "pin-all-desktops.js" in args[0]
+            return True, "(7,)"
+        return True, "()"
+
+    monkeypatch.setattr(dbus_cli, "gdbus_call", fake)
+    assert presets.pin_conky_windows_on_all_desktops()
+    assert calls == [
+        ("/Scripting", "unloadScript"),
+        ("/Scripting", "loadScript"),
+        ("/Scripting/Script7", "run"),
+        ("/Scripting", "unloadScript"),
+    ]
+    script = (presets.conky_cache_dir() / "pin-all-desktops.js").read_text(encoding="utf-8")
+    assert "PlasmaColorizerConky" in script and "onAllDesktops = true" in script

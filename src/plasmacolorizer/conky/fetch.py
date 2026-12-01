@@ -157,7 +157,14 @@ def fetch_esv_line() -> str:
     yday = datetime.now(timezone.utc).timetuple().tm_yday
     q = _DAILY_PASSAGES[(yday - 1) % len(_DAILY_PASSAGES)]
     url = "https://api.esv.org/v3/passage/text/?" + urllib.parse.urlencode(
-        {"q": q, "include-headings": "false"}
+        {
+            "q": q,
+            "include-headings": "false",
+            # Verse numbers / footnote markers show up as "[1]" / "(1)" clutter.
+            "include-verse-numbers": "false",
+            "include-footnotes": "false",
+            "include-footnote-body": "false",
+        }
     )
     try:
         data = _http_get_json(

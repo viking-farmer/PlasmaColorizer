@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -15,7 +17,7 @@ from pathlib import Path
 from shutil import which
 
 from plasmacolorizer.conky.settings_store import load_conky_settings
-from plasmacolorizer.conky.templating import context_from_palette, render_template
+from plasmacolorizer.conky.templating import _TOKEN_RE, context_from_palette, render_template
 from plasmacolorizer.conky.themes import get_theme
 from plasmacolorizer.core.palette import MaterialPalette, rgb_to_hex
 
@@ -104,6 +106,95 @@ def conky_binary() -> str | None:
     return which("conky")
 
 
+_VERSION_CACHE: dict[str, tuple[int, int, int] | None] = {}
+
+
+def conky_version() -> tuple[int, int, int] | None:
+    """``(major, minor, patch)`` of the installed Conky, or ``None`` if unknown."""
+    exe = conky_binary()
+    if not exe:
+        return None
+    if exe in _VERSION_CACHE:
+        return _VERSION_CACHE[exe]
+    version = None
+    try:
+        out = subprocess.run(
+            [exe, "--version"], capture_output=True, text=True, timeout=5, check=False,
+        ).stdout
+        m = re.search(r"conky\s+(\d+)\.(\d+)\.(\d+)", out)
+        if m:
+            version = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    _VERSION_CACHE[exe] = version
+    return version
+
+
+def uses_alpha_window_colour() -> bool:
+    """Conky ≥ 1.22 takes background alpha in ``own_window_colour`` (``#AARRGGBB``).
+
+    Those versions removed ``own_window_argb_visual`` and deprecated
+    ``own_window_argb_value`` / ``own_window_transparent``. Unknown versions are
+    treated as modern.
+    """
+    v = conky_version()
+    return v is None or v >= (1, 22, 0)
+
+
+def window_background_lines(surface_rgb: tuple[int, int, int], opacity: float) -> str:
+    """``conky.config`` lines for a tinted, partly transparent panel background.
+
+    Only the *background* is translucent; text stays fully opaque. (The old
+    ``_NET_WM_WINDOW_OPACITY`` approach faded the text along with it.)
+    """
+    alpha = round(max(0.0, min(1.0, float(opacity))) * 255)
+    rgb = rgb_to_hex(surface_rgb).lstrip("#")
+    if uses_alpha_window_colour():
+        return f"    own_window_colour = '#{alpha:02x}{rgb}',"
+    return (
+        "    own_window_transparent = false,\n"
+        f"    own_window_colour = '{rgb}',\n"
+        "    own_window_argb_visual = true,\n"
+        f"    own_window_argb_value = {alpha},"
+    )
+
+
+_SKIP_IFACE_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "vnet", "tun", "tap", "wg", "zt")
+
+
+def network_interfaces() -> list[tuple[str, str]]:
+    """``(interface, label)`` for real network devices, Wi-Fi first.
+
+    The old template only knew ``wlo1`` / ``wlan0`` / ``eth0``, so the Net
+    section stayed empty on predictable names like ``wlp0s20f3`` / ``enp3s0``.
+    """
+    root = Path("/sys/class/net")
+    out: list[tuple[int, str, str]] = []
+    try:
+        names = sorted(p.name for p in root.iterdir())
+    except OSError:
+        return []
+    for name in names:
+        if name.startswith(_SKIP_IFACE_PREFIXES):
+            continue
+        if (root / name / "wireless").exists() or (root / name / "phy80211").exists():
+            out.append((0, name, "Wi-Fi"))
+        elif (root / name / "device").exists():
+            out.append((1, name, "Ethernet"))
+    return [(name, label) for _rank, name, label in sorted(out)]
+
+
+def _net_body() -> str:
+    ifaces = network_interfaces()
+    if not ifaces:
+        return "${color3}No network interfaces found"
+    return "\n".join(
+        # Plain text: "↓/↑" render as empty boxes in common Xft "sans" fonts.
+        f"${{if_up {n}}}${{color3}}{label}${{alignr}}in ${{downspeed {n}}} · out ${{upspeed {n}}}${{endif}}"
+        for n, label in ifaces
+    )
+
+
 def load_preset_template(preset_id: str) -> str:
     if preset_id not in PRESETS:
         raise KeyError(f"Unknown preset: {preset_id}")
@@ -114,25 +205,6 @@ def load_preset_template(preset_id: str) -> str:
 
 def _hex6(pal: MaterialPalette, key: str, default: tuple[int, int, int]) -> str:
     return rgb_to_hex(pal.colors.get(key, default)).lstrip("#")
-
-
-# Neutral “desktop behind panel” guess — used to fake translucency without ARGB (no KWin blur ghosts).
-_DESKTOP_BACKDROP_DARK = (30, 30, 36)
-_DESKTOP_BACKDROP_LIGHT = (248, 248, 252)
-
-
-def _blend_panel_opacity(
-    surface_rgb: tuple[int, int, int],
-    *,
-    is_dark: bool,
-    opacity: float,
-) -> tuple[int, int, int]:
-    """Blend surface toward a backdrop RGB. ``opacity`` 1 = solid surface, 0 = solid backdrop."""
-    o = max(0.0, min(1.0, opacity))
-    back = _DESKTOP_BACKDROP_DARK if is_dark else _DESKTOP_BACKDROP_LIGHT
-    return tuple(
-        min(255, max(0, round(surface_rgb[i] * o + back[i] * (1.0 - o)))) for i in range(3)
-    )
 
 
 def _system_stats_body(style: str, pal: MaterialPalette) -> str:
@@ -177,7 +249,10 @@ def _escape_conky_text(value: str) -> str:
 
 def _shortcuts_body(settings) -> str:
     """Render the editable shortcut rows as ``${color1}Label${alignr}Keys`` lines."""
-    shortcuts = getattr(settings, "conky_shortcuts", None) or []
+    if hasattr(settings, "active_shortcuts"):
+        shortcuts = settings.active_shortcuts()
+    else:
+        shortcuts = getattr(settings, "conky_shortcuts", None) or []
     lines: list[str] = []
     for sc in shortcuts:
         label = _escape_conky_text(str(getattr(sc, "label", "") or ""))
@@ -238,10 +313,9 @@ def build_render_context(pal: MaterialPalette, *, preset_id: str | None = None) 
     # (slider lowest = 255, slider highest = 0).  The panel colour is the
     # palette surface so partial alpha shows the wallpaper through a tinted layer.
     surf = pal.colors.get("surface", (22, 22, 28))
-    ctx["panel_bg_hex6"] = rgb_to_hex(surf).lstrip("#")
     settings = load_conky_settings()
-    opa = max(0.0, min(1.0, float(settings.conky_panel_opacity)))
-    ctx["conky_window_alpha"] = str(round(opa * 255))
+    ctx["conky_window_background"] = window_background_lines(surf, settings.conky_panel_opacity)
+    ctx["net_body"] = _net_body()
 
     theme = get_theme(settings.conky_theme_id)
     ctx["theme_font_body"] = theme.font_body
@@ -269,6 +343,11 @@ def render_preset(preset_id: str, pal: MaterialPalette) -> Path:
         raise KeyError(f"Unknown preset: {preset_id}")
     raw = load_preset_template(preset_id)
     ctx = build_render_context(pal, preset_id=preset_id)
+    missing = sorted(set(_TOKEN_RE.findall(raw)) - set(ctx))
+    if missing:
+        logging.getLogger(__name__).warning(
+            "Conky preset %s: unknown template token(s) %s rendered empty", preset_id, missing,
+        )
     body = render_template(raw, ctx)
     out_dir = rendered_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -426,12 +505,64 @@ def _apply_window_opacity(
     threading.Thread(target=_worker, daemon=True).start()
 
 
+_PIN_SCRIPT = """
+for (const w of workspace.windowList()) {
+  if (String(w.resourceClass) === "PlasmaColorizerConky" && !w.onAllDesktops) {
+    w.onAllDesktops = true;
+  }
+}
+"""
+
+
+def pin_conky_windows_on_all_desktops() -> bool:
+    """Show bundled Conky panels on every virtual desktop.
+
+    Conky's ``sticky`` hint only sets ``_NET_WM_STATE_STICKY``; KWin keeps the
+    window on one desktop, and an already-mapped window's desktop can't be
+    changed by setting a property from outside. A one-shot KWin script can.
+    """
+    from plasmacolorizer.core import dbus_cli
+
+    path = conky_cache_dir() / "pin-all-desktops.js"
+    try:
+        conky_cache_dir().mkdir(parents=True, exist_ok=True)
+        path.write_text(_PIN_SCRIPT, encoding="utf-8")
+    except OSError:
+        return False
+    name = "plasmacolorizer-pin-conky"
+    kw = "org.kde.KWin"
+    dbus_cli.gdbus_call(kw, "/Scripting", "org.kde.kwin.Scripting.unloadScript", dbus_cli.gvariant_str(name))
+    ok, out = dbus_cli.gdbus_call(
+        kw, "/Scripting", "org.kde.kwin.Scripting.loadScript",
+        dbus_cli.gvariant_str(str(path)), dbus_cli.gvariant_str(name),
+    )
+    m = re.search(r"(-?\d+)", out) if ok else None
+    if not m or int(m.group(1)) < 0:
+        return False
+    ran, _ = dbus_cli.gdbus_call(kw, f"/Scripting/Script{m.group(1)}", "org.kde.kwin.Script.run")
+    dbus_cli.gdbus_call(kw, "/Scripting", "org.kde.kwin.Scripting.unloadScript", dbus_cli.gvariant_str(name))
+    return ran
+
+
+def _pin_after_map(delays_s: tuple[float, ...] = (0.6, 2.0)) -> None:
+    """Pin once Conky's window has had time to map (background thread)."""
+
+    def _worker() -> None:
+        for delay in delays_s:
+            time.sleep(delay)
+            pin_conky_windows_on_all_desktops()
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def apply_panel_opacity_to_running(opacity: float | None = None) -> None:
     """Push the current transparency setting to every running bundled Conky.
 
     Useful when the slider changes but a full re-render/restart is overkill —
     KWin honours the new ``_NET_WM_WINDOW_OPACITY`` value live.
     """
+    if uses_alpha_window_colour():
+        return  # opacity lives in the rendered config; re-render + restart instead
     if opacity is None:
         opacity = load_conky_settings().conky_panel_opacity
     for pid, meta in PRESETS.items():
@@ -517,12 +648,14 @@ def _spawn_conky(preset_id: str, cfg: Path) -> tuple[bool, str]:
         return False, f"conky exited immediately{detail}"
 
     _pid_file(preset_id).write_text(str(proc.pid), encoding="utf-8")
-    # Conky's own ARGB visual is unreliable under XWayland/KWin, so push the
-    # universal _NET_WM_WINDOW_OPACITY hint as soon as the window is mapped.
-    _apply_window_opacity(
-        PRESETS[preset_id].window_title,
-        load_conky_settings().conky_panel_opacity,
-    )
+    _pin_after_map()
+    if not uses_alpha_window_colour():
+        # Older Conky: its ARGB value was unreliable under XWayland/KWin, so
+        # fall back to whole-window opacity (this also fades the text).
+        _apply_window_opacity(
+            PRESETS[preset_id].window_title,
+            load_conky_settings().conky_panel_opacity,
+        )
     return True, f"started pid {proc.pid} ({cfg})"
 
 

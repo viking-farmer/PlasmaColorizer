@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 _SYSTEM_STATS_STYLES = frozenset({"text", "bar", "graph"})
@@ -47,6 +47,43 @@ def default_conky_shortcuts() -> list[ConkyShortcut]:
     ]
 
 
+def default_konveyor_shortcuts() -> list[ConkyShortcut]:
+    """Everyday Konveyor (scrolling tiler) binds; Meta+K shows the full cheat sheet."""
+    return [
+        ConkyShortcut("Cheat sheet", "Meta+K"),
+        ConkyShortcut("Terminal", "Meta+Enter"),
+        ConkyShortcut("Close window", "Meta+Q"),
+        ConkyShortcut("Focus column", "Meta+Left / Right"),
+        ConkyShortcut("Focus up / down", "Meta+Up / Down"),
+        ConkyShortcut("Move column", "Meta+Ctrl+Left / Right"),
+        ConkyShortcut("First / last column", "Meta+Home / End"),
+        ConkyShortcut("Workspace up / down", "Meta+PgUp / PgDn"),
+        ConkyShortcut("Go to workspace", "Meta+1-9"),
+        ConkyShortcut("Column to workspace", "Meta+Ctrl+1-9"),
+        ConkyShortcut("Cycle column width", "Meta+R"),
+        ConkyShortcut("Narrower / wider", "Meta+- / Meta+="),
+        ConkyShortcut("Center column", "Meta+C"),
+        ConkyShortcut("Fill available width", "Meta+Ctrl+F"),
+        ConkyShortcut("Fullscreen", "Meta+F"),
+        ConkyShortcut("Float / tile", "Meta+Space"),
+        ConkyShortcut("Tabbed column", "Meta+Shift+W"),
+        ConkyShortcut("Join / leave column", "Meta+, / Meta+."),
+    ]
+
+
+#: Shortcut sets the Shortcuts widget can show: id → (label, settings field, defaults).
+SHORTCUT_SETS: dict[str, tuple[str, str, Callable[[], list[ConkyShortcut]]]] = {
+    "plasma": ("Plasma (KDE)", "conky_shortcuts", default_conky_shortcuts),
+    "konveyor": ("Konveyor", "conky_shortcuts_konveyor", default_konveyor_shortcuts),
+}
+DEFAULT_SHORTCUT_SET = "plasma"
+
+
+def normalize_shortcut_set(value: Any) -> str:
+    key = str(value or "").strip().lower()
+    return key if key in SHORTCUT_SETS else DEFAULT_SHORTCUT_SET
+
+
 @dataclass
 class ConkySettings:
     esv_api_key: str = ""
@@ -69,6 +106,18 @@ class ConkySettings:
     conky_theme_id: str = "material"
     # Editable entries for the bundled "shortcuts" preset (label + key combo).
     conky_shortcuts: list[ConkyShortcut] = field(default_factory=default_conky_shortcuts)
+    # Second list for the Konveyor tiler, and which list the widget shows.
+    conky_shortcuts_konveyor: list[ConkyShortcut] = field(default_factory=default_konveyor_shortcuts)
+    conky_shortcut_set: str = DEFAULT_SHORTCUT_SET
+
+    def shortcuts_for(self, set_id: str) -> list[ConkyShortcut]:
+        return list(getattr(self, SHORTCUT_SETS[normalize_shortcut_set(set_id)][1]))
+
+    def set_shortcuts_for(self, set_id: str, rows: list[ConkyShortcut]) -> None:
+        setattr(self, SHORTCUT_SETS[normalize_shortcut_set(set_id)][1], list(rows))
+
+    def active_shortcuts(self) -> list[ConkyShortcut]:
+        return self.shortcuts_for(self.conky_shortcut_set)
     # Window role for bundled presets.
     # ``normal_below`` is the Plasma-visible default (desktop-type windows sit
     # under plasmashell's wallpaper layer and look "dead" while still running).
@@ -96,6 +145,10 @@ class ConkySettings:
             autostart_preset_ids=_opt_str_list(data.get("autostart_preset_ids")),
             conky_theme_id=_opt_theme_id(data.get("conky_theme_id")),
             conky_shortcuts=_opt_shortcuts(data.get("conky_shortcuts")),
+            conky_shortcuts_konveyor=_opt_shortcuts(
+                data.get("conky_shortcuts_konveyor"), default=default_konveyor_shortcuts,
+            ),
+            conky_shortcut_set=normalize_shortcut_set(data.get("conky_shortcut_set")),
             conky_window_mode=_opt_window_mode(data.get("conky_window_mode")),
         )
 
@@ -156,13 +209,15 @@ def _opt_str_list(v: Any) -> list[str]:
     return [x for x in v if isinstance(x, str)]
 
 
-def _opt_shortcuts(v: Any) -> list[ConkyShortcut]:
+def _opt_shortcuts(
+    v: Any, *, default: Callable[[], list[ConkyShortcut]] = default_conky_shortcuts,
+) -> list[ConkyShortcut]:
     # Missing key (older settings files) → bundled defaults.
     # Present-but-empty list → the user intentionally cleared every shortcut.
     if v is None:
-        return default_conky_shortcuts()
+        return default()
     if not isinstance(v, list):
-        return default_conky_shortcuts()
+        return default()
     out: list[ConkyShortcut] = []
     for item in v:
         sc = ConkyShortcut.from_json_dict(item)
