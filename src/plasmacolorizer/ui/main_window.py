@@ -10,6 +10,7 @@ from PyQt6.QtCore import QObject, QPoint, QSize, Qt, QThread, QTimer, QUrl
 from PyQt6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -103,6 +104,7 @@ from plasmacolorizer.core.terminal_settings import (
     save_terminal_settings,
 )
 from plasmacolorizer.ui.component_color_dialog import ComponentColorDialog
+from plasmacolorizer.ui.style import stylesheet_for_palette
 from plasmacolorizer.workers import (
     GeocodeSearchWorker,
     GenerateSchemeWorker,
@@ -979,6 +981,16 @@ class MainWindow(QMainWindow):
             strong_panel_tint=self._plasma_strong_panel_tint.isChecked(),
         )
 
+    def _apply_app_theme(self) -> None:
+        """Restyle the app's own interior from the palette shown in the swatches."""
+        app = QApplication.instance()
+        if app is None or not self.isVisible():
+            return  # showEvent applies it once the window is on screen
+        qss = stylesheet_for_palette(self._effective_palette())
+        if qss != getattr(self, "_applied_qss", None):
+            app.setStyleSheet(qss)
+            self._applied_qss = qss
+
     def _effective_palette(self) -> MaterialPalette | None:
         if self._last_palette is None:
             return None
@@ -1018,6 +1030,7 @@ class MainWindow(QMainWindow):
     def _refresh_color_previews(self, pal: MaterialPalette | None = None) -> None:
         self._update_palette_swatches(pal)
         self._update_component_color_swatches()
+        self._apply_app_theme()
         if hasattr(self, "_term_preview"):
             self._term_update_preview()
 
@@ -1588,6 +1601,10 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------- shutdown
 
+    def showEvent(self, event) -> None:  # noqa: N802, ANN001 (Qt API)
+        super().showEvent(event)
+        self._apply_app_theme()
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 (Qt API)
         """Make sure background threads do not keep the process alive."""
         if hasattr(self, "_wallpaper_poll_timer"):
@@ -1970,8 +1987,10 @@ class MainWindow(QMainWindow):
 
     # --- Conky tab -----------------------------------------------------
     def _build_conky_tab(self) -> QWidget:
-        wrap = QWidget()
-        root = QVBoxLayout(wrap)
+        content = QWidget()
+        content.setObjectName("scrollContent")
+        root = QVBoxLayout(content)
+        root.setSpacing(14)
 
         bin_path = conky_presets.conky_binary()
         if not bin_path:
@@ -1983,10 +2002,16 @@ class MainWindow(QMainWindow):
             miss.setTextFormat(Qt.TextFormat.RichText)
             root.addWidget(miss)
 
-        bundled = QGroupBox("Bundled Conky presets")
-        bundled_layout = QVBoxLayout()
-
-        settings_form = QFormLayout()
+        # ── Panels ────────────────────────────────────────────────────────
+        panels = QGroupBox("Panels")
+        panels_layout = QVBoxLayout(panels)
+        panels_hint = QLabel(
+            "Start the panels you want; each picks its colours from the Colorizer tab. "
+            "Panels sit below your windows, so they show on an uncovered desktop."
+        )
+        panels_hint.setObjectName("hint")
+        panels_hint.setWordWrap(True)
+        panels_layout.addWidget(panels_hint)
         self._conky_esv_key = QLineEdit()
         self._conky_esv_key.setEchoMode(QLineEdit.EchoMode.Password)
         self._conky_esv_key.setPlaceholderText("Crossway API token (api.esv.org)")
@@ -2025,8 +2050,8 @@ class MainWindow(QMainWindow):
         self._conky_system_stats_style.addItem("Bar — CPU & RAM bars", "bar")
         self._conky_system_stats_style.addItem("Graph — CPU & RAM history", "graph")
         self._conky_system_stats_style.setToolTip(
-            'How the bundled "System" preset draws CPU and RAM. Save, then '
-            '"Apply colors to running Conkys" or restart that preset.'
+            'How the bundled "System" preset draws CPU and RAM. '
+            "Running panels update automatically."
         )
 
         self._conky_theme_combo = QComboBox()
@@ -2075,25 +2100,6 @@ class MainWindow(QMainWindow):
         transparency_row.addWidget(self._conky_panel_transparency, 1)
         transparency_row.addWidget(self._conky_panel_transparency_label)
 
-        settings_form.addRow("ESV API key", self._conky_esv_key)
-        settings_form.addRow("Weather quick pick", quick_row)
-        settings_form.addRow("Weather city", self._conky_weather_city)
-        settings_form.addRow("Weather lat, lon", self._conky_weather_latlon)
-        settings_form.addRow("Weather temperature", self._conky_weather_temp_unit)
-        settings_form.addRow("Conky theme", self._conky_theme_combo)
-        settings_form.addRow('System preset: CPU / RAM', self._conky_system_stats_style)
-        settings_form.addRow("Bundled panel transparency", transparency_row)
-        settings_form.addRow("Panel window mode", self._conky_window_mode)
-        bundled_layout.addLayout(settings_form)
-
-        save_row = QHBoxLayout()
-        save_cfg = QPushButton("Save Conky settings")
-        save_cfg.setObjectName("secondary")
-        save_cfg.clicked.connect(self._conky_save_settings_clicked)
-        save_row.addWidget(save_cfg)
-        save_row.addStretch(1)
-        bundled_layout.addLayout(save_row)
-
         self._conky_status_labels = {}
         self._conky_position_combos: dict[str, QComboBox] = {}
         for pid, meta in conky_presets.PRESETS.items():
@@ -2102,7 +2108,7 @@ class MainWindow(QMainWindow):
             pos_combo = QComboBox()
             pos_combo.setMinimumWidth(132)
             pos_combo.setToolTip(
-                "Screen position (3×3 grid). Save Conky settings, then Apply colors or restart this preset."
+                "Screen corner / edge for this panel (3×3 grid). A running panel moves right away."
             )
             for align_key, grid_label in conky_presets.CONKY_GRID_ALIGNMENTS:
                 pos_combo.addItem(grid_label, userData=align_key)
@@ -2120,31 +2126,22 @@ class MainWindow(QMainWindow):
             b_stop.clicked.connect(lambda _c=False, p=pid: self._conky_stop_preset(p))
             row.addWidget(b_start)
             row.addWidget(b_stop)
-            bundled_layout.addLayout(row)
+            panels_layout.addLayout(row)
 
         apply_row = QHBoxLayout()
-        apply_colors = QPushButton("Apply colors to running Conkys")
+        apply_colors = QPushButton("Refresh running panels")
+        apply_colors.setObjectName("secondary")
         apply_colors.setToolTip(
-            "Re-render bundled configs from the current palette and restart any preset that was running."
+            "Re-render every panel from the current palette and restart the running ones."
         )
         apply_colors.clicked.connect(self._conky_apply_colors_clicked)
-        stop_all = QPushButton("Stop all presets")
+        stop_all = QPushButton("Stop all")
         stop_all.setObjectName("secondary")
         stop_all.clicked.connect(self._conky_stop_all_clicked)
-        recover_btn = QPushButton("Recover Plasma desktop")
-        recover_btn.setObjectName("secondary")
-        recover_btn.setToolTip(
-            "Emergency: stop all Conky panels, disable Conky login autostart, "
-            "stop the wallpaper daemon, and restart plasmashell if it is missing. "
-            "Does not change colour schemes."
-        )
-        recover_btn.clicked.connect(self._conky_recover_desktop_clicked)
         apply_row.addWidget(apply_colors)
         apply_row.addWidget(stop_all)
-        apply_row.addWidget(recover_btn)
         apply_row.addStretch(1)
-        bundled_layout.addLayout(apply_row)
-
+        panels_layout.addLayout(apply_row)
         self._conky_autostart_check = QCheckBox(
             "Auto-start running Conkys at login (remember last state)"
         )
@@ -2154,24 +2151,52 @@ class MainWindow(QMainWindow):
             "using the last rendered configs in ~/.local/share/plasmacolorizer/conky/rendered/."
         )
         self._conky_autostart_check.toggled.connect(self._on_conky_autostart_toggled)
-        bundled_layout.addWidget(self._conky_autostart_check)
+        panels_layout.addWidget(self._conky_autostart_check)
 
-        bundled.setLayout(bundled_layout)
-        root.addWidget(bundled)
+        root.addWidget(panels)
 
+        # ── Appearance ────────────────────────────────────────────────────
+        look = QGroupBox("Appearance")
+        look_form = QFormLayout(look)
+        look_form.addRow("Theme", self._conky_theme_combo)
+        look_form.addRow("System panel: CPU / RAM", self._conky_system_stats_style)
+        look_form.addRow("Background transparency", transparency_row)
+        look_form.addRow("Window placement", self._conky_window_mode)
+        root.addWidget(look)
+
+        # ── Data sources ──────────────────────────────────────────────────
+        data = QGroupBox("Data sources")
+        data_layout = QVBoxLayout(data)
+        data_form = QFormLayout()
+        data_form.addRow("ESV API key (Verse)", self._conky_esv_key)
+        data_form.addRow("Weather place", quick_row)
+        data_form.addRow("Weather city", self._conky_weather_city)
+        data_form.addRow("Weather lat, lon", self._conky_weather_latlon)
+        data_form.addRow("Temperature", self._conky_weather_temp_unit)
+        data_layout.addLayout(data_form)
+        data_hint = QLabel(
+            "Verse text comes from the ESV API (api.esv.org — Crossway terms apply). "
+            "Weather comes from Open-Meteo (open-meteo.com), no key needed."
+        )
+        data_hint.setObjectName("hint")
+        data_hint.setWordWrap(True)
+        data_layout.addWidget(data_hint)
+        root.addWidget(data)
+
+        # ── Shortcuts widget ──────────────────────────────────────────────
         root.addWidget(self._build_conky_shortcuts_group())
 
-        hint = QLabel(
-            "Bundled presets use <code>{{token}}</code> colors from the Colorizer tab. "
-            "Verse uses ESV (Crossway terms apply). Weather uses "
-            "<a href=\"https://open-meteo.com\">Open-Meteo</a> "
-            "(<a href=\"https://open-meteo.com/en/docs/geocoding-api\">geocoding</a> for search)."
-        )
-        hint.setWordWrap(True)
-        hint.setOpenExternalLinks(True)
-        hint.setTextFormat(Qt.TextFormat.RichText)
-        root.addWidget(hint)
-
+        # ── Custom template (advanced, collapsed) ─────────────────────────
+        self._conky_adv_toggle = QToolButton()
+        self._conky_adv_toggle.setObjectName("sectionToggle")
+        self._conky_adv_toggle.setText("Custom template (advanced)")
+        self._conky_adv_toggle.setCheckable(True)
+        self._conky_adv_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._conky_adv_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        root.addWidget(self._conky_adv_toggle)
+        self._conky_adv_box = QWidget()
+        adv_layout = QVBoxLayout(self._conky_adv_box)
+        adv_layout.setContentsMargins(0, 0, 0, 0)
         custom = QGroupBox("Custom template")
         custom_layout = QVBoxLayout()
         ch = QLabel(
@@ -2214,7 +2239,7 @@ class MainWindow(QMainWindow):
         custom_layout.addLayout(btn_row)
 
         custom.setLayout(custom_layout)
-        root.addWidget(custom)
+        adv_layout.addWidget(custom)
 
         preview_box = QGroupBox("Preview")
         pv_layout = QVBoxLayout()
@@ -2227,9 +2252,32 @@ class MainWindow(QMainWindow):
         scroll.setWidget(self._conky_preview)
         pv_layout.addWidget(scroll)
         preview_box.setLayout(pv_layout)
-        root.addWidget(preview_box)
+        adv_layout.addWidget(preview_box)
 
+        self._conky_adv_box.setVisible(False)
+        self._conky_adv_toggle.toggled.connect(self._conky_adv_box.setVisible)
+        self._conky_adv_toggle.toggled.connect(
+            lambda on: self._conky_adv_toggle.setArrowType(
+                Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow
+            )
+        )
+        root.addWidget(self._conky_adv_box)
+        root.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.viewport().setObjectName("scrollViewport")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(content)
+        wrap = QWidget()
+        wrap_layout = QVBoxLayout(wrap)
+        wrap_layout.setContentsMargins(0, 0, 0, 0)
+        wrap_layout.addWidget(scroll)
+
+        self._conky_loading = True
         self._load_conky_settings_into_fields()
+        self._conky_loading = False
+        self._connect_conky_autosave()
         self._refresh_conky_status_labels()
         self._conky_status_timer = QTimer(self)
         self._conky_status_timer.setInterval(2500)
@@ -2272,7 +2320,7 @@ class MainWindow(QMainWindow):
         header = table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        table.setMinimumHeight(180)
+        table.setMinimumHeight(320)
         self._conky_shortcuts_table = table
         layout.addWidget(table)
 
@@ -2295,15 +2343,10 @@ class MainWindow(QMainWindow):
         for b in (add_btn, remove_btn, up_btn, down_btn, reset_btn):
             btn_row.addWidget(b)
         btn_row.addStretch(1)
-        layout.addLayout(btn_row)
-
-        save_row = QHBoxLayout()
         save_btn = QPushButton("Save shortcuts")
-        save_btn.setObjectName("secondary")
         save_btn.clicked.connect(self._conky_shortcuts_save_clicked)
-        save_row.addWidget(save_btn)
-        save_row.addStretch(1)
-        layout.addLayout(save_row)
+        btn_row.addWidget(save_btn)
+        layout.addLayout(btn_row)
 
         box.setLayout(layout)
         return box
@@ -2650,18 +2693,8 @@ class MainWindow(QMainWindow):
         s.conky_panel_opacity = max(0.0, min(1.0, 1.0 - value / 100.0))
         save_conky_settings(s)
         if conky_presets.uses_alpha_window_colour():
-            # Modern Conky: opacity is part of the rendered config, so re-render
-            # and restart running panels — off the UI thread (it takes ~1–2 s).
-            pal = self._effective_palette()
-            if pal is not None:
-                import threading
-
-                def _work() -> None:
-                    for msg in conky_presets.refresh_running_presets(pal):
-                        self._logger.info(msg)
-
-                threading.Thread(target=_work, daemon=True).start()
-
+            # Modern Conky: opacity is part of the rendered config → re-render.
+            self._refresh_conky_panels(set(conky_presets.PRESETS))
     def _refresh_system_style_lock(self) -> None:
         """When the chosen theme forces a system widget style, lock the user combo to it."""
         theme_id = self._conky_theme_combo.currentData() if self._conky_theme_combo else None
@@ -2697,7 +2730,7 @@ class MainWindow(QMainWindow):
                     combo.setCurrentIndex(i)
                     break
 
-    def _conky_save_settings_clicked(self) -> None:
+    def _conky_save_settings(self) -> Path:
         # Mutate the loaded settings so newer fields (autostart, etc.) survive saves.
         settings = load_conky_settings()
         lat, lon = self._parse_lat_lon_field(self._conky_weather_latlon.text())
@@ -2725,8 +2758,61 @@ class MainWindow(QMainWindow):
         }
         settings.autostart_enabled = bool(self._conky_autostart_check.isChecked())
         path = save_conky_settings(settings)
-        self._append_log(f"Conky settings saved to {path}")
-        self.statusBar().showMessage(f"Conky settings saved to {path}", 6000)
+        self._logger.info("Conky settings saved to %s", path)
+        return path
+
+    # --- Conky autosave ------------------------------------------------------
+
+    def _connect_conky_autosave(self) -> None:
+        """Save Conky settings on change and refresh only the panels affected."""
+        everything = tuple(conky_presets.PRESETS)
+        for combo in (self._conky_theme_combo, self._conky_system_stats_style, self._conky_window_mode):
+            combo.currentIndexChanged.connect(lambda *_a: self._schedule_conky_autosave(everything))
+        for pid, combo in self._conky_position_combos.items():
+            combo.currentIndexChanged.connect(lambda *_a, p=pid: self._schedule_conky_autosave((p,)))
+        self._conky_weather_temp_unit.currentIndexChanged.connect(
+            lambda *_a: self._schedule_conky_autosave(("weather",))
+        )
+        self._conky_weather_preset.currentIndexChanged.connect(
+            lambda *_a: self._schedule_conky_autosave(("weather",))
+        )
+        for edit in (self._conky_weather_city, self._conky_weather_latlon):
+            edit.editingFinished.connect(lambda: self._schedule_conky_autosave(("weather",)))
+        self._conky_esv_key.editingFinished.connect(lambda: self._schedule_conky_autosave(("verse",)))
+
+    def _schedule_conky_autosave(self, refresh: tuple[str, ...] = ()) -> None:
+        if getattr(self, "_conky_loading", False) or getattr(self, "_loading_settings", False):
+            return
+        if not hasattr(self, "_conky_autosave_timer"):
+            self._conky_autosave_timer = QTimer(self)
+            self._conky_autosave_timer.setSingleShot(True)
+            self._conky_autosave_timer.setInterval(600)
+            self._conky_autosave_timer.timeout.connect(self._run_conky_autosave)
+            self._conky_pending_refresh: set[str] = set()
+        self._conky_pending_refresh.update(refresh)
+        self._conky_autosave_timer.start()
+
+    def _run_conky_autosave(self) -> None:
+        self._conky_save_settings()
+        targets = set(self._conky_pending_refresh)
+        self._conky_pending_refresh.clear()
+        self.statusBar().showMessage("Conky settings saved.", 4000)
+        self._refresh_conky_panels(targets)
+
+    def _refresh_conky_panels(self, preset_ids: set[str]) -> None:
+        """Re-render + restart the given panels if running (background thread)."""
+        running = [p for p in preset_ids if conky_presets.is_preset_running(p)]
+        pal = self._effective_palette()
+        if not running or pal is None:
+            return
+        import threading
+
+        def _work() -> None:
+            for pid in running:
+                ok, msg = conky_presets.start_preset(pid, pal)
+                self._logger.info("Conky [%s] refresh: %s", pid, msg)
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _refresh_conky_status_labels(self) -> None:
         for pid, lab in self._conky_status_labels.items():
@@ -2790,11 +2876,7 @@ class MainWindow(QMainWindow):
             return
         running = [p for p in conky_presets.PRESETS if conky_presets.is_preset_running(p)]
         if not running:
-            QMessageBox.information(
-                self,
-                "Conky",
-                "No bundled presets are running. Start one first, or use this after you have Conkys up.",
-            )
+            self.statusBar().showMessage("No panels are running — start one above.", 6000)
             return
         for p in running:
             conky_presets.stop_preset(p)
