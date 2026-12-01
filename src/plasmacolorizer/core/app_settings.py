@@ -34,7 +34,9 @@ class AppSettings:
     wallpaper_monitor: int = 0
     # Persisted Colorizer tab generation options (used by daemon + next UI session).
     quantizer_quality: int = 4
-    primary_bias_strength: float = 0.0
+    # Material scheme variant (see core.palette.PALETTE_STYLES) and contrast level.
+    palette_style: str = "tonal_spot"
+    palette_contrast: float = 0.0
     dark_mode: str = "follow"  # follow | dark | light
     scheme_accent: str = "primary"
     scheme_emphasis: str = "secondary"
@@ -84,9 +86,8 @@ class AppSettings:
             quantizer_quality=_opt_int_range(
                 data.get("quantizer_quality"), default=4, minimum=1, maximum=10,
             ),
-            primary_bias_strength=_opt_float_range(
-                data.get("primary_bias_strength"), default=0.0,
-            ),
+            palette_style=_opt_str(data.get("palette_style"), default="tonal_spot"),
+            palette_contrast=_opt_float_range(data.get("palette_contrast"), default=0.0),
             dark_mode=_opt_str(data.get("dark_mode"), default="follow"),
             scheme_accent=_opt_str(data.get("scheme_accent"), default="primary"),
             scheme_emphasis=_opt_str(data.get("scheme_emphasis"), default="secondary"),

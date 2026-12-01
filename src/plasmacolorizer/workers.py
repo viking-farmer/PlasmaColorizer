@@ -49,31 +49,37 @@ class WorkerResult:
 def compute_material_palette_from_wallpaper(
     *,
     src_path: str,
-    primary_bias_strength: float,
     dark: bool | None,
     quality: int,
+    style: str = pal.DEFAULT_PALETTE_STYLE,
+    contrast: float = 0.0,
     log=None,
 ) -> MaterialPalette:
-    """Quantize image, optional primary bias, build Material You palette (no disk writes)."""
+    """Quantize image and build a Material You palette (no disk writes)."""
     log = log or get_logger()
     src = src_path
     if not Path(src).is_file():
         raise FileNotFoundError(f"Wallpaper image not found: {src}")
 
     log.debug("quantize %s", src)
-    seed = pal.seed_color_from_image(src, quality=quality)
+    seed_res = pal.seed_from_image(src, quality=quality)
+    seed = seed_res.argb
     log.debug("seed argb = 0x%08x", seed)
+    if seed_res.low_chroma:
+        log.info(
+            "Wallpaper has almost no colour; using its dominant tone 0x%08x as seed "
+            "(Neutral or Monochrome styles may suit it best).",
+            seed,
+        )
 
     if dark is None:
         dark = kde_prefs.is_plasma_dark_scheme_preferred()
     else:
         dark = bool(dark)
 
-    if primary_bias_strength > 0:
-        seed = pal.apply_primary_bias(seed, primary_bias_strength, dark=dark)
-        log.debug("seed after primary bias = 0x%08x", seed)
-
-    return pal.build_palette(seed, dark=dark)
+    style = pal.normalize_palette_style(style)
+    log.debug("palette style=%s contrast=%.2f dark=%s", style, contrast, dark)
+    return pal.build_palette(seed, dark=dark, contrast=contrast, style=style)
 
 
 class PreviewPaletteWorker(QObject):
@@ -87,13 +93,15 @@ class PreviewPaletteWorker(QObject):
         self,
         *,
         src_path: str,
-        primary_bias_strength: float,
         dark: bool | None,
         quality: int,
+        style: str = pal.DEFAULT_PALETTE_STYLE,
+        contrast: float = 0.0,
     ) -> None:
         super().__init__()
         self._src_path = src_path
-        self._primary_bias = primary_bias_strength
+        self._style = pal.normalize_palette_style(style)
+        self._contrast = contrast
         self._dark = dark
         self._quality = quality
         self._log = get_logger()
@@ -107,8 +115,8 @@ class PreviewPaletteWorker(QObject):
         try:
             self._emit(f"Source image: {self._src_path}")
             self._emit(f"Quantizing image (quality={self._quality})...")
-            if self._primary_bias > 0:
-                self._emit(f"Applying primary color bias ({self._primary_bias * 100:.0f}%)...")
+            label = pal.PALETTE_STYLES[self._style][0]
+            self._emit(f"Palette style: {label}, contrast {self._contrast * 100:.0f}%")
             if self._dark is None:
                 self._emit("Resolving dark/light from KDE preferences…")
             else:
@@ -116,7 +124,8 @@ class PreviewPaletteWorker(QObject):
             self._emit("Building Material You palette…")
             mpl = compute_material_palette_from_wallpaper(
                 src_path=self._src_path,
-                primary_bias_strength=self._primary_bias,
+                style=self._style,
+                contrast=self._contrast,
                 dark=self._dark,
                 quality=self._quality,
                 log=log,
@@ -219,16 +228,18 @@ class GenerateSchemeWorker(QObject):
         self,
         *,
         src_path: str,
-        primary_bias_strength: float,
         dark: bool | None,
         quality: int,
+        style: str = pal.DEFAULT_PALETTE_STYLE,
+        contrast: float = 0.0,
         choices: SchemeApplyChoices | None = None,
         swatch_overrides: dict[str, tuple[int, int, int]] | None = None,
         app_settings: AppSettings | None = None,
     ) -> None:
         super().__init__()
         self._src_path = src_path
-        self._primary_bias = primary_bias_strength
+        self._style = pal.normalize_palette_style(style)
+        self._contrast = contrast
         self._dark = dark
         self._quality = quality
         self._choices = choices
@@ -245,8 +256,8 @@ class GenerateSchemeWorker(QObject):
         try:
             self._emit(f"Source image: {self._src_path}")
             self._emit(f"Quantizing image (quality={self._quality})...")
-            if self._primary_bias > 0:
-                self._emit(f"Applying primary color bias ({self._primary_bias * 100:.0f}%)...")
+            label = pal.PALETTE_STYLES[self._style][0]
+            self._emit(f"Palette style: {label}, contrast {self._contrast * 100:.0f}%")
             if self._dark is None:
                 dark = kde_prefs.is_plasma_dark_scheme_preferred()
                 self._emit(f"Dark mode (follow KDE): {dark}")
@@ -257,7 +268,8 @@ class GenerateSchemeWorker(QObject):
             self._emit("Building Material You palette...")
             mpl = compute_material_palette_from_wallpaper(
                 src_path=self._src_path,
-                primary_bias_strength=self._primary_bias,
+                style=self._style,
+                contrast=self._contrast,
                 dark=self._dark,
                 quality=self._quality,
                 log=log,

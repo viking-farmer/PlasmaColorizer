@@ -105,7 +105,8 @@ def generate_and_apply_from_wallpaper(
         log.info("%sgenerate+apply from %s", prefix, src)
         palette = compute_material_palette_from_wallpaper(
             src_path=src,
-            primary_bias_strength=app.primary_bias_strength,
+            style=app.palette_style,
+            contrast=app.palette_contrast,
             dark=dark,
             quality=app.quantizer_quality,
             log=log,

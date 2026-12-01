@@ -10,13 +10,14 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] "Follow KDE" dark/light was always dark after the first apply (now ignores our own scheme name and uses the Global Theme)
 - [x] Generate / Preview reused a stale on-screen path instead of asking Plasma for the current wallpaper
 
-## Step 2 — Palette quality
+## Step 2 — Palette quality (branch `fix/settings-sync-and-detection`)
 
-- [ ] Add a palette-style option (Tonal spot / Vibrant / Content / Fidelity / Expressive …); tonal spot is very muted
-- [ ] "Primary color bias" slider has no effect on output (tonal spot keeps only the seed hue) — remove or redesign
-- [ ] Bias hue blending does not wrap around 0°/360° (`palette.apply_primary_bias`)
-- [ ] Grey / low-chroma wallpapers fall back to Google blue via `Score.score` — consider a fallback seed or a warning
-- [ ] Dead code: `as_flat_hex` nested inside `merge_palette_color_overrides` (`core/palette.py`)
+- [x] Add a palette-style option — all 9 Material variants (Tonal spot default, Vibrant, Content, Fidelity, Expressive, Rainbow, Fruit salad, Neutral, Monochrome); used by UI and daemon
+- [x] Removed the "Primary color bias" slider (had no effect on output); replaced with a real Material **Contrast** slider
+- [x] Bias hue wrap-around — moot, `apply_primary_bias` removed
+- [x] Grey / low-chroma wallpapers no longer become Google blue — fall back to the image's dominant tone and log a hint
+- [x] Dead code: `as_flat_hex` restored as a real `MaterialPalette` method
+- [x] Changing style / contrast re-previews automatically (no disk writes)
 
 ## Step 3 — UI ↔ daemon consistency
 

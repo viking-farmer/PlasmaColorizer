@@ -78,7 +78,13 @@ from plasmacolorizer.core.component_colors import (
     resolve_override_rgb,
 )
 from plasmacolorizer.core.logger import get_logger, log_file_path
-from plasmacolorizer.core.palette import MaterialPalette, merge_palette_color_overrides, rgb_to_hex
+from plasmacolorizer.core.palette import (
+    PALETTE_STYLES,
+    MaterialPalette,
+    merge_palette_color_overrides,
+    normalize_palette_style,
+    rgb_to_hex,
+)
 from plasmacolorizer.core.plasma_scheme import SchemeApplyChoices, str_to_panel_opacity_mode
 from plasmacolorizer.core import terminals as terminal_backends
 from plasmacolorizer.core.terminal_settings import (
@@ -205,26 +211,40 @@ class MainWindow(QMainWindow):
         self._dark_combo = QComboBox()
         self._dark_combo.addItems(["Follow KDE", "Force dark", "Force light"])
 
-        primary_bias_row = QHBoxLayout()
-        self._primary_bias_slider = QSlider(Qt.Orientation.Horizontal)
-        self._primary_bias_slider.setRange(0, 100)
-        self._primary_bias_slider.setValue(0)
-        self._primary_bias_slider.setToolTip(
-            "Nudges the wallpaper seed toward the Material primary accent for the "
-            "chosen light/dark mode. 0% = raw extracted colour, 100% = strongest "
-            "primary emphasis (still wallpaper-driven, not a fixed hue)."
+        self._style_combo = QComboBox()
+        for key, (label, desc, _cls) in PALETTE_STYLES.items():
+            self._style_combo.addItem(label, key)
+            self._style_combo.setItemData(
+                self._style_combo.count() - 1, desc, Qt.ItemDataRole.ToolTipRole,
+            )
+        self._style_combo.setToolTip(
+            "How the wallpaper colour is turned into a palette. Tonal spot is muted; "
+            "Vibrant and Content keep much more of the wallpaper's colour."
         )
-        self._primary_bias_label = QLabel("0%")
-        self._primary_bias_slider.valueChanged.connect(
-            lambda v: self._primary_bias_label.setText(f"{v}%")
+
+        contrast_row = QHBoxLayout()
+        self._contrast_slider = QSlider(Qt.Orientation.Horizontal)
+        self._contrast_slider.setRange(0, 100)
+        self._contrast_slider.setValue(0)
+        self._contrast_slider.setToolTip(
+            "Material contrast level: 0% = standard, 50% = medium, 100% = high. "
+            "Higher values push text and accents further from their backgrounds."
         )
-        primary_bias_row.addWidget(self._primary_bias_slider, 1)
-        primary_bias_row.addWidget(self._primary_bias_label)
+        self._contrast_label = QLabel("0%")
+        self._contrast_slider.valueChanged.connect(
+            lambda v: self._contrast_label.setText(f"{v}%")
+        )
+        contrast_row.addWidget(self._contrast_slider, 1)
+        contrast_row.addWidget(self._contrast_label)
+        # Re-preview (no disk writes) so the swatches reflect the new choice.
+        self._style_combo.currentIndexChanged.connect(self._on_palette_option_changed)
+        self._contrast_slider.sliderReleased.connect(self._on_palette_option_changed)
 
         form.addRow("Screen index", self._monitor)
         form.addRow("Quantizer quality", self._quality)
-        form.addRow("UI mode", self._dark_combo)
-        form.addRow("Primary color bias", primary_bias_row)
+        form.addRow("Light / dark", self._dark_combo)
+        form.addRow("Palette style", self._style_combo)
+        form.addRow("Contrast", contrast_row)
 
         box.setLayout(form)
         layout.addWidget(box)
@@ -679,7 +699,8 @@ class MainWindow(QMainWindow):
         self._wallpaper_daemon.blockSignals(False)
         self._monitor.setValue(app.wallpaper_monitor)
         self._quality.setValue(app.quantizer_quality)
-        self._primary_bias_slider.setValue(int(round(app.primary_bias_strength * 100)))
+        self._set_combo_data(self._style_combo, normalize_palette_style(app.palette_style))
+        self._contrast_slider.setValue(int(round(app.palette_contrast * 100)))
         self._set_dark_mode_combo(app.dark_mode)
         self._set_combo_data(self._accent_combo, app.scheme_accent)
         self._set_combo_data(self._emphasis_combo, app.scheme_emphasis)
@@ -708,6 +729,9 @@ class MainWindow(QMainWindow):
                 combo.setCurrentIndex(i)
                 return
 
+    def _palette_style_from_ui(self) -> str:
+        return normalize_palette_style(str(self._style_combo.currentData() or ""))
+
     def _scheme_links_from_ui(self) -> str:
         data = self._links_combo.currentData()
         return data if isinstance(data, str) else ""
@@ -726,7 +750,8 @@ class MainWindow(QMainWindow):
             wallpaper_daemon_poll_interval_s=prev.wallpaper_daemon_poll_interval_s,
             wallpaper_monitor=self._monitor.value(),
             quantizer_quality=self._quality.value(),
-            primary_bias_strength=self._primary_bias_slider.value() / 100.0,
+            palette_style=self._palette_style_from_ui(),
+            palette_contrast=self._contrast_slider.value() / 100.0,
             dark_mode=self._dark_mode_from_ui(),
             scheme_accent=str(self._accent_combo.currentData() or "primary"),
             scheme_emphasis=str(self._emphasis_combo.currentData() or "secondary"),
@@ -1113,7 +1138,8 @@ class MainWindow(QMainWindow):
         thread = QThread(self)
         worker = PreviewPaletteWorker(
             src_path=src,
-            primary_bias_strength=self._primary_bias_slider.value() / 100.0,
+            style=self._palette_style_from_ui(),
+            contrast=self._contrast_slider.value() / 100.0,
             dark=self._dark_choice(),
             quality=self._quality.value(),
         )
@@ -1128,6 +1154,18 @@ class MainWindow(QMainWindow):
         worker.failed.connect(thread.quit)
         thread.finished.connect(self._on_thread_finished)
         thread.start()
+
+    def _on_palette_option_changed(self, *_args: object) -> None:
+        if getattr(self, "_loading_settings", False):
+            return
+        self._save_app_settings_from_ui()
+        if self._last_palette is None:
+            return  # nothing previewed yet; the next Preview / Generate uses it
+        if self._thread is not None and self._thread.isRunning():
+            return
+        src = self._resolve_wallpaper_path(silent=True)
+        if src:
+            self._start_preview_palette(src)
 
     def _on_preview_palette(self) -> None:
         if self._thread is not None and self._thread.isRunning():
@@ -1247,7 +1285,8 @@ class MainWindow(QMainWindow):
         thread = QThread(self)  # parented -> stays alive with MainWindow
         worker = GenerateSchemeWorker(
             src_path=src,
-            primary_bias_strength=self._primary_bias_slider.value() / 100.0,
+            style=self._palette_style_from_ui(),
+            contrast=self._contrast_slider.value() / 100.0,
             dark=self._dark_choice(),
             quality=self._quality.value(),
             choices=self._scheme_choices(),

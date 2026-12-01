@@ -28,7 +28,8 @@ def test_opening_window_does_not_overwrite_saved_settings(
         wallpaper_monitor=1,
         dark_mode="light",
         scheme_accent="tertiary",
-        primary_bias_strength=0.5,
+        palette_style="vibrant",
+        palette_contrast=0.5,
         quantizer_quality=7,
         wallpaper_daemon_enabled=False,
         last_applied_wallpaper_fingerprint="abc",
@@ -41,13 +42,16 @@ def test_opening_window_does_not_overwrite_saved_settings(
         assert disk.wallpaper_monitor == 1
         assert disk.dark_mode == "light"
         assert disk.scheme_accent == "tertiary"
-        assert disk.primary_bias_strength == 0.5
+        assert disk.palette_style == "vibrant"
+        assert disk.palette_contrast == 0.5
         assert disk.quantizer_quality == 7
         assert disk.wallpaper_daemon_enabled is False
         assert disk.last_applied_wallpaper_fingerprint == "abc"
         # UI reflects disk too.
         assert not win._wallpaper_daemon.isChecked()
         assert not win._apply_konsole_scheme.isChecked()
+        assert win._style_combo.currentData() == "vibrant"
+        assert win._contrast_slider.value() == 50
     finally:
         win.close()
 
