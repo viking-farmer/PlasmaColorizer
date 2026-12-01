@@ -605,3 +605,21 @@ def stop_all_presets() -> None:
 def render_all_presets(pal: MaterialPalette) -> dict[str, Path]:
     """Render every bundled preset (does not start Conky)."""
     return {pid: render_preset(pid, pal) for pid in PRESETS}
+
+
+def refresh_running_presets(pal: MaterialPalette) -> list[str]:
+    """Re-render every bundled preset and restart the ones that are running.
+
+    Safe to call headless (wallpaper daemon). Returns one log line per restarted
+    preset. Rendered configs are refreshed even when nothing is running, so the
+    login autostart entries pick up the current colours.
+    """
+    running = [p for p in PRESETS if is_preset_running(p)]
+    for p in running:
+        stop_preset(p)
+    render_all_presets(pal)
+    msgs: list[str] = []
+    for p in running:
+        _ok, msg = start_preset(p, pal)
+        msgs.append(f"Conky [{p}] palette refresh: {msg}")
+    return msgs

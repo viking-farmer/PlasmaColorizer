@@ -37,6 +37,12 @@ class AppSettings:
     # Material scheme variant (see core.palette.PALETTE_STYLES) and contrast level.
     palette_style: str = "tonal_spot"
     palette_contrast: float = 0.0
+    # Manual swatch pins: Material token → [r, g, b]. Applied on top of every
+    # generated palette (UI and daemon) until reset.
+    palette_swatch_overrides: dict[str, list[int]] = field(default_factory=dict)
+    # Explicit image to use instead of the Plasma wallpaper. While set, the
+    # wallpaper daemon / in-app watcher pause so they don't revert it.
+    wallpaper_override_path: str = ""
     dark_mode: str = "follow"  # follow | dark | light
     scheme_accent: str = "primary"
     scheme_emphasis: str = "secondary"
@@ -88,6 +94,8 @@ class AppSettings:
             ),
             palette_style=_opt_str(data.get("palette_style"), default="tonal_spot"),
             palette_contrast=_opt_float_range(data.get("palette_contrast"), default=0.0),
+            palette_swatch_overrides=_parse_swatch_overrides(data.get("palette_swatch_overrides")),
+            wallpaper_override_path=str(data.get("wallpaper_override_path") or "").strip(),
             dark_mode=_opt_str(data.get("dark_mode"), default="follow"),
             scheme_accent=_opt_str(data.get("scheme_accent"), default="primary"),
             scheme_emphasis=_opt_str(data.get("scheme_emphasis"), default="secondary"),
@@ -99,6 +107,31 @@ class AppSettings:
                 data.get("last_applied_wallpaper_fingerprint") or "",
             ).strip(),
         )
+
+
+def swatch_overrides_to_tuples(
+    raw: dict[str, list[int]] | None,
+) -> dict[str, tuple[int, int, int]]:
+    return {k: (int(v[0]), int(v[1]), int(v[2])) for k, v in (raw or {}).items()}
+
+
+def swatch_overrides_from_tuples(
+    overrides: dict[str, tuple[int, int, int]] | None,
+) -> dict[str, list[int]]:
+    return {k: [int(c) & 255 for c in v[:3]] for k, v in (overrides or {}).items()}
+
+
+def _parse_swatch_overrides(raw: Any) -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, (list, tuple)) and len(val) >= 3:
+            try:
+                out[key] = [int(val[0]) & 255, int(val[1]) & 255, int(val[2]) & 255]
+            except (TypeError, ValueError):
+                continue
+    return out
 
 
 def _resolve_panel_opacity_mode(data: dict[str, Any]) -> str:

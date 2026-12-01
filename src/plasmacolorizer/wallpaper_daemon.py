@@ -18,6 +18,7 @@ from pathlib import Path
 
 from plasmacolorizer.core.apply_pipeline import generate_and_apply_from_wallpaper
 from plasmacolorizer.core.app_settings import AppSettings, load_app_settings
+from plasmacolorizer.core.locks import is_locked_elsewhere, try_acquire_exclusive
 from plasmacolorizer.core.logger import get_logger
 from plasmacolorizer.core.wallpaper_watch import (
     WALLPAPER_CHANGE_DEBOUNCE_MS,
@@ -38,11 +39,19 @@ def pid_file_path() -> Path:
     return pid_dir() / "daemon.pid"
 
 
+def instance_lock_path() -> Path:
+    """Held (flock) for the daemon's whole life; never deleted, so it can't race."""
+    return pid_dir() / "daemon.lock"
+
+
 def autostart_dir() -> Path:
     return Path(os.path.expanduser(f"~/{AUTOSTART_DIR_NAME}"))
 
 
 def is_daemon_running() -> bool:
+    if is_locked_elsewhere(instance_lock_path()):
+        return True
+    # Fallback for a daemon started by an older version (pid file only).
     path = pid_file_path()
     if not path.is_file():
         return False
@@ -72,6 +81,31 @@ def stop_daemon() -> bool:
         path.unlink(missing_ok=True)
         return False
     return True
+
+
+def wait_for_daemon_exit(timeout_s: float = 8.0) -> bool:
+    """After ``stop_daemon()``: wait until no daemon holds the lock / pid file."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not is_daemon_running():
+            return True
+        time.sleep(0.1)
+    return not is_daemon_running()
+
+
+def _legacy_daemon_alive() -> bool:
+    """A daemon from an older version (no instance lock) still listed in the pid file."""
+    try:
+        pid = int(pid_file_path().read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if pid == os.getpid():
+        return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
+    except OSError:
+        return False
+    return b"plasmacolorizer" in cmdline and b"daemon" in cmdline
 
 
 def _write_pid() -> None:
@@ -152,6 +186,7 @@ def run_loop(app: AppSettings | None = None) -> int:
     debounce_s = WALLPAPER_CHANGE_DEBOUNCE_MS / 1000.0
     interval = max(1.0, float(settings.wallpaper_daemon_poll_interval_s))
     null_fp_streak = 0
+    override_logged = False
 
     while not _STOP:
         settings = load_app_settings()
@@ -161,6 +196,22 @@ def run_loop(app: AppSettings | None = None) -> int:
         if not settings.auto_apply_on_wallpaper_change:
             time.sleep(interval)
             continue
+        if settings.wallpaper_override_path:
+            # The user pinned an explicit image; following the Plasma wallpaper
+            # now would silently revert their choice.
+            if not override_logged:
+                log.info(
+                    "[daemon] paused: override image is set (%s)",
+                    settings.wallpaper_override_path,
+                )
+                override_logged = True
+            pending_fp = None
+            pending_since = None
+            time.sleep(interval)
+            continue
+        if override_logged:
+            log.info("[daemon] override cleared; following the Plasma wallpaper again")
+            override_logged = False
 
         fp = wallpaper_fingerprint(settings.wallpaper_monitor)
         now = time.monotonic()
@@ -272,7 +323,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    if is_daemon_running() and not args.foreground:
+    # Single instance, even with --foreground: two daemons fight over the
+    # same files and double-apply every wallpaper change.
+    instance_lock = try_acquire_exclusive(instance_lock_path())
+    if instance_lock is None or _legacy_daemon_alive():
+        if instance_lock is not None:
+            instance_lock.close()
         sys.stderr.write("PlasmaColorizer wallpaper daemon is already running.\n")
         return 1
 
@@ -283,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_loop()
     finally:
         _remove_pid()
+        instance_lock.close()
 
 
 if __name__ == "__main__":

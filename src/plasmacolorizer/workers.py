@@ -26,6 +26,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from plasmacolorizer.core import kde_prefs
 from plasmacolorizer.core import palette as pal
 from plasmacolorizer.core import plasma_scheme
+from plasmacolorizer.core.locks import apply_lock
 from plasmacolorizer.core.logger import get_logger
 from plasmacolorizer.core.app_settings import AppSettings
 from plasmacolorizer.core.palette import MaterialPalette, merge_palette_color_overrides
@@ -44,6 +45,8 @@ class WorkerResult:
     konsole_error: str = ""
     dolphin_error: str = ""
     dolphin_note: str = ""
+    #: Generated palette before manual swatch pins (``palette`` = what was written).
+    base_palette: MaterialPalette | None = None
 
 
 def compute_material_palette_from_wallpaper(
@@ -152,10 +155,12 @@ class ApplyPaletteWorker(QObject):
         palette: MaterialPalette,
         choices: SchemeApplyChoices | None,
         app_settings: AppSettings | None = None,
+        base_palette: MaterialPalette | None = None,
     ) -> None:
         super().__init__()
         self._src = src_path
         self._palette = palette
+        self._base_palette = base_palette
         self._choices = choices
         self._app_settings = app_settings
         self._log = get_logger()
@@ -168,9 +173,10 @@ class ApplyPaletteWorker(QObject):
         log.info("ApplyPaletteWorker.run() started")
         try:
             self._emit("Writing Plasma .colors file and kdeglobals…")
-            disk = plasma_scheme.apply_material_palette_to_disk(
-                self._palette, self._choices, app_settings=self._app_settings,
-            )
+            with apply_lock():
+                disk = plasma_scheme.apply_material_palette_to_disk(
+                    self._palette, self._choices, app_settings=self._app_settings,
+                )
             if not disk.apply_ok:
                 self._emit(f"kdeglobals write failed: {disk.apply_error}")
                 self.finished.emit(WorkerResult(
@@ -181,6 +187,7 @@ class ApplyPaletteWorker(QObject):
                     apply_ok=False,
                     apply_error=disk.apply_error,
                     choices=self._choices,
+                    base_palette=self._base_palette,
                 ))
                 return
             self._emit(f"Scheme written: {disk.scheme_path}")
@@ -207,6 +214,7 @@ class ApplyPaletteWorker(QObject):
                 apply_ok=True,
                 apply_error="",
                 choices=self._choices,
+                base_palette=self._base_palette,
                 konsole_error=disk.konsole_error,
                 dolphin_error=disk.dolphin_error,
                 dolphin_note=disk.dolphin_note,
@@ -274,14 +282,16 @@ class GenerateSchemeWorker(QObject):
                 quality=self._quality,
                 log=log,
             )
+            base = mpl
             if self._swatch_overrides:
                 mpl = merge_palette_color_overrides(mpl, self._swatch_overrides)
                 self._emit("Applied manual swatch overrides before writing scheme.")
 
             self._emit("Writing Plasma .colors file and kdeglobals…")
-            disk = plasma_scheme.apply_material_palette_to_disk(
-                mpl, self._choices, app_settings=self._app_settings,
-            )
+            with apply_lock():
+                disk = plasma_scheme.apply_material_palette_to_disk(
+                    mpl, self._choices, app_settings=self._app_settings,
+                )
             if not disk.apply_ok:
                 self._emit(disk.apply_error)
                 self.finished.emit(WorkerResult(
@@ -292,6 +302,7 @@ class GenerateSchemeWorker(QObject):
                     apply_ok=False,
                     apply_error=disk.apply_error,
                     choices=self._choices,
+                    base_palette=base,
                 ))
                 return
 
@@ -319,6 +330,7 @@ class GenerateSchemeWorker(QObject):
                 apply_ok=True,
                 apply_error="",
                 choices=self._choices,
+                base_palette=base,
                 konsole_error=disk.konsole_error,
                 dolphin_error=disk.dolphin_error,
                 dolphin_note=disk.dolphin_note,

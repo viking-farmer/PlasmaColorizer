@@ -56,7 +56,13 @@ from plasmacolorizer.conky.settings_store import (
 from plasmacolorizer.conky.templating import render_template
 from plasmacolorizer.core import plasma_scheme
 from plasmacolorizer.core import wallpaper as wp
-from plasmacolorizer.core.app_settings import AppSettings, load_app_settings, save_app_settings
+from plasmacolorizer.core.app_settings import (
+    AppSettings,
+    load_app_settings,
+    save_app_settings,
+    swatch_overrides_from_tuples,
+    swatch_overrides_to_tuples,
+)
 from plasmacolorizer.core.wallpaper_watch import (
     WALLPAPER_CHANGE_DEBOUNCE_MS,
     WALLPAPER_POLL_INTERVAL_MS,
@@ -77,6 +83,7 @@ from plasmacolorizer.core.component_colors import (
     overrides_to_settings_dict,
     resolve_override_rgb,
 )
+from plasmacolorizer.core.last_apply import last_apply_mtime_ns, read_last_apply
 from plasmacolorizer.core.logger import get_logger, log_file_path
 from plasmacolorizer.core.palette import (
     PALETTE_STYLES,
@@ -141,6 +148,13 @@ class MainWindow(QMainWindow):
         self._wallpaper_poll_timer.setInterval(WALLPAPER_POLL_INTERVAL_MS)
         self._wallpaper_poll_timer.timeout.connect(self._on_wallpaper_poll_tick)
 
+        # Follow applies made by the background watcher (another process).
+        self._last_apply_seen_ns = last_apply_mtime_ns()
+        self._last_apply_timer = QTimer(self)
+        self._last_apply_timer.setInterval(2000)
+        self._last_apply_timer.timeout.connect(self._on_last_apply_tick)
+        self._last_apply_timer.start()
+
         tabs = QTabWidget()
         log_tab = self._build_log_tab()
         color_tab = self._build_color_tab()
@@ -197,6 +211,7 @@ class MainWindow(QMainWindow):
         path_row.addWidget(btn_detect)
         form.addRow("Current", path_row)
         form.addRow("Override", self._manual_path)
+        self._manual_path.editingFinished.connect(self._on_override_path_changed)
 
         self._monitor = QSpinBox()
         self._monitor.setRange(0, 16)
@@ -522,7 +537,7 @@ class MainWindow(QMainWindow):
 
         clear_manual = QPushButton("Clear override")
         clear_manual.setObjectName("secondary")
-        clear_manual.clicked.connect(self._manual_path.clear)
+        clear_manual.clicked.connect(self._on_clear_override)
         actions.addWidget(self._preview_btn)
         actions.addWidget(self._apply_plasma_btn)
         actions.addWidget(self._apply_btn)
@@ -700,6 +715,8 @@ class MainWindow(QMainWindow):
         self._monitor.setValue(app.wallpaper_monitor)
         self._quality.setValue(app.quantizer_quality)
         self._set_combo_data(self._style_combo, normalize_palette_style(app.palette_style))
+        self._swatch_overrides = swatch_overrides_to_tuples(app.palette_swatch_overrides)
+        self._manual_path.setText(app.wallpaper_override_path)
         self._contrast_slider.setValue(int(round(app.palette_contrast * 100)))
         self._set_dark_mode_combo(app.dark_mode)
         self._set_combo_data(self._accent_combo, app.scheme_accent)
@@ -752,6 +769,8 @@ class MainWindow(QMainWindow):
             quantizer_quality=self._quality.value(),
             palette_style=self._palette_style_from_ui(),
             palette_contrast=self._contrast_slider.value() / 100.0,
+            palette_swatch_overrides=swatch_overrides_from_tuples(self._swatch_overrides),
+            wallpaper_override_path=self._manual_path.text().strip(),
             dark_mode=self._dark_mode_from_ui(),
             scheme_accent=str(self._accent_combo.currentData() or "primary"),
             scheme_emphasis=str(self._emphasis_combo.currentData() or "secondary"),
@@ -807,6 +826,8 @@ class MainWindow(QMainWindow):
                 "Watcher: running" if running else "Watcher: not running",
                 "autostart on" if autostart else "autostart off",
             ]
+            if self._manual_path.text().strip():
+                parts.append("paused while Override is set")
             self._daemon_status.setText(" · ".join(parts))
         else:
             self._daemon_status.setText("Background watcher disabled — in-app polling only when open.")
@@ -829,7 +850,8 @@ class MainWindow(QMainWindow):
 
     def _on_restart_wallpaper_daemon(self) -> None:
         self._save_app_settings_from_ui()
-        wallpaper_daemon.stop_daemon()
+        if wallpaper_daemon.stop_daemon() and not wallpaper_daemon.wait_for_daemon_exit():
+            self._append_log("WARN: old wallpaper watcher did not exit within 8s.")
         if self._wallpaper_daemon.isChecked():
             self._ensure_wallpaper_daemon_running()
         self._update_daemon_status_label()
@@ -856,7 +878,7 @@ class MainWindow(QMainWindow):
         return merge_palette_color_overrides(self._last_palette, self._swatch_overrides)
 
     def _clear_swatches(self) -> None:
-        self._swatch_overrides.clear()
+        """Blank the swatch buttons (no palette yet). Pinned colours are kept."""
         for btn in self._swatch_buttons:
             btn.setToolTip("")
             btn.setStyleSheet(
@@ -991,6 +1013,7 @@ class MainWindow(QMainWindow):
         if not chosen.isValid():
             return
         self._swatch_overrides[key] = (chosen.red(), chosen.green(), chosen.blue())
+        self._save_app_settings_from_ui()
         self._refresh_color_previews()
         self._append_log(f"Swatch override {key}={rgb_to_hex(self._swatch_overrides[key])}")
 
@@ -1000,6 +1023,7 @@ class MainWindow(QMainWindow):
         chosen = menu.exec(global_pos)
         if chosen is reset_one and key in self._swatch_overrides:
             del self._swatch_overrides[key]
+            self._save_app_settings_from_ui()
             self._refresh_color_previews()
             self._append_log(f"Swatch {key} reset to generated palette.")
 
@@ -1007,6 +1031,7 @@ class MainWindow(QMainWindow):
         if not self._swatch_overrides:
             return
         self._swatch_overrides.clear()
+        self._save_app_settings_from_ui()
         if self._last_palette is not None:
             self._refresh_color_previews(self._last_palette)
         else:
@@ -1155,6 +1180,45 @@ class MainWindow(QMainWindow):
         thread.finished.connect(self._on_thread_finished)
         thread.start()
 
+    def _on_override_path_changed(self) -> None:
+        if getattr(self, "_loading_settings", False):
+            return
+        self._save_app_settings_from_ui()
+        self._update_daemon_status_label()
+        path = self._manual_path.text().strip()
+        if path:
+            self._append_log(
+                f"Override set: {path} — automatic wallpaper re-apply is paused until you clear it."
+            )
+
+    def _on_clear_override(self) -> None:
+        had = bool(self._manual_path.text().strip())
+        self._manual_path.clear()
+        self._save_app_settings_from_ui()
+        self._update_daemon_status_label()
+        if had:
+            self._append_log("Override cleared — following the Plasma wallpaper again.")
+            # The in-app watcher compares against this; force a fresh look.
+            self._last_wallpaper_fingerprint = None
+
+    def _on_last_apply_tick(self) -> None:
+        mtime = last_apply_mtime_ns()
+        if mtime is None or mtime == self._last_apply_seen_ns:
+            return
+        if self._thread is not None and self._thread.isRunning():
+            return  # look again after our own work finishes
+        self._last_apply_seen_ns = mtime
+        rec = read_last_apply()
+        if rec is None or rec.pid == os.getpid():
+            return
+        self._last_palette = rec.base_palette
+        self._last_wallpaper_src = rec.src
+        self._path_display.setText(rec.src)
+        self._last_wallpaper_fingerprint = wallpaper_fingerprint_for_path(rec.src)
+        self._update_palette_swatches(rec.base_palette)
+        self._update_component_color_swatches()
+        self._append_log(f"[watcher] Background watcher applied {rec.src}; swatches updated.")
+
     def _on_palette_option_changed(self, *_args: object) -> None:
         if getattr(self, "_loading_settings", False):
             return
@@ -1181,7 +1245,6 @@ class MainWindow(QMainWindow):
         if not isinstance(pal, MaterialPalette):
             self._append_log("Preview finished with unexpected payload.")
             return
-        self._swatch_overrides.clear()
         self._last_palette = pal
         self._update_palette_swatches(pal)
         self._update_component_color_swatches()
@@ -1190,7 +1253,11 @@ class MainWindow(QMainWindow):
             f"Preview ready: primary={rgb_to_hex(pri)}, dark={pal.is_dark}. "
             "Adjust accent / emphasis / links above, then Apply scheme to Plasma."
         )
-        self._refresh_running_conkys()
+        if self._swatch_overrides:
+            self._append_log(
+                f"{len(self._swatch_overrides)} pinned swatch colour(s) stay on top "
+                "(gold border) — right-click a swatch or Reset swatches to unpin."
+            )
 
     def _on_apply_scheme_only(self) -> None:
         if self._thread is not None and self._thread.isRunning():
@@ -1234,6 +1301,7 @@ class MainWindow(QMainWindow):
             palette=pal_apply,
             choices=self._scheme_choices(),
             app_settings=self._app_settings_from_ui(),
+            base_palette=self._last_palette,
         )
         self._thread = thread
         self._worker = worker
@@ -1324,10 +1392,10 @@ class MainWindow(QMainWindow):
     def _on_worker_finished(self, payload: object) -> None:
         self._close_busy()
         result: WorkerResult = payload  # type: ignore[assignment]
-        self._last_palette = result.palette
-        self._swatch_overrides.clear()
+        base = result.base_palette or result.palette
+        self._last_palette = base
         self._path_display.setText(str(result.src))
-        self._update_palette_swatches(result.palette)
+        self._update_palette_swatches(base)
         self._update_component_color_swatches()
         pri = result.palette.colors.get("primary", (0, 0, 0))
         self._append_log(f"Palette ready: primary={rgb_to_hex(pri)}, dark={result.palette.is_dark}")
@@ -1444,6 +1512,8 @@ class MainWindow(QMainWindow):
             self._wallpaper_poll_timer.stop()
         if hasattr(self, "_wallpaper_debounce_timer"):
             self._wallpaper_debounce_timer.stop()
+        if hasattr(self, "_last_apply_timer"):
+            self._last_apply_timer.stop()
         thread = self._thread
         if thread is not None and thread.isRunning():
             self._logger.info("closeEvent: stopping worker thread")
@@ -2597,15 +2667,8 @@ class MainWindow(QMainWindow):
         pal = self._effective_palette()
         if pal is None:
             return
-        running = [p for p in conky_presets.PRESETS if conky_presets.is_preset_running(p)]
-        if not running:
-            return
-        for p in running:
-            conky_presets.stop_preset(p)
-        conky_presets.render_all_presets(pal)
-        for p in running:
-            ok, msg = conky_presets.start_preset(p, pal)
-            self._append_log(f"Conky [{p}] palette refresh: {msg}")
+        for msg in conky_presets.refresh_running_presets(pal):
+            self._append_log(msg)
         self._refresh_conky_status_labels()
 
     def _require_palette(self) -> MaterialPalette | None:

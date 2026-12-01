@@ -19,14 +19,15 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] Dead code: `as_flat_hex` restored as a real `MaterialPalette` method
 - [x] Changing style / contrast re-previews automatically (no disk writes)
 
-## Step 3 — UI ↔ daemon consistency
+## Step 3 — UI ↔ daemon consistency (branch `fix/settings-sync-and-detection`)
 
-- [ ] Persist manual swatch overrides so the daemon applies them too; keep base palette separate from overrides (Reset can't undo after apply today)
-- [ ] Persist the Override image path; daemon must pause while it is set (today it reverts Override applies)
-- [ ] UI should notice daemon applies (e.g. daemon writes `last_palette.json`, UI watches it) so "Apply scheme" can't write a stale palette back
-- [ ] UI workers write to disk without `apply_lock()` — wrap them like the daemon
-- [ ] Two daemons can run at once (pid-file check is racy) — use an flock on the pid file
-- [ ] Daemon applies never refresh Conky; Preview *does* restart Conkys (should not write anything)
+- [x] Manual swatch colours are saved (`palette_swatch_overrides`) and applied by UI *and* daemon; base palette kept separate so Reset works after apply
+- [x] Override image path is saved (`wallpaper_override_path`); daemon pauses while it is set, status line says so
+- [x] UI follows daemon applies via `~/.cache/plasmacolorizer/last_apply.json` (swatches/path update; "Apply" can't push a stale palette back)
+- [x] UI workers now take the shared `apply_lock()` (moved to `core/locks.py`)
+- [x] Single watcher: flock-held `daemon.lock`, plus refusal beside a legacy (pid-file) daemon; "Restart watcher" waits for the old one to exit
+- [x] Daemon applies refresh running Conkys and re-render configs; Preview no longer restarts Conky
+- [x] `_clear_swatches()` no longer wipes pinned colours when no palette is loaded
 
 ## Step 4 — Live panel updates without restarting plasmashell
 
