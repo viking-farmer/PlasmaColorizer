@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
-import subprocess
 from configparser import ConfigParser
 from io import StringIO
 from pathlib import Path
 
 from plasmacolorizer.core.palette import MaterialPalette
+from plasmacolorizer.core import dbus_cli
 
 KONSOLE_SCHEME_ID = "PlasmaColorizer"
 # Mirror scheme name — toggled during live reload so Konsole picks up file changes.
@@ -232,6 +231,38 @@ def read_default_konsole_profile_name() -> str:
     return "Profile 1"
 
 
+def _konsolerc_has_default_profile() -> bool:
+    try:
+        text = konsolerc_path().read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(
+        line.strip().startswith("DefaultProfile=") and line.split("=", 1)[1].strip()
+        for line in text.splitlines()
+    )
+
+
+def ensure_konsolerc_default_profile(name: str) -> bool:
+    """Make ``name`` Konsole's default profile when konsolerc names none.
+
+    Without this a fresh setup gets a themed ``Profile 1.profile`` that Konsole
+    never uses (it falls back to its built-in profile). Returns True if written.
+    """
+    if _konsolerc_has_default_profile():
+        return False
+    rc = konsolerc_path()
+    try:
+        text = rc.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    text = _replace_section_kv(text, "Desktop Entry", "DefaultProfile", f"{name}.profile")
+    rc.parent.mkdir(parents=True, exist_ok=True)
+    tmp = rc.with_suffix(rc.suffix + ".plasmacolorizer.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, rc)
+    return True
+
+
 def _replace_section_kv(text: str, section: str, key: str, value: str) -> str:
     """Replace or append ``key=value`` inside ``[section]``."""
     header = f"[{section}]"
@@ -280,6 +311,7 @@ def patch_konsole_profile_color_scheme(
     *,
     bold_intense: bool = True,
     font: str | None = None,
+    cursor: tuple[int, int, int] | None = None,
 ) -> Path:
     """Point the default (or named) Konsole profile at ``PlasmaColorizer`` colorscheme.
 
@@ -287,6 +319,8 @@ def patch_konsole_profile_color_scheme(
     string (see :func:`konsole_font_string`), sets the profile ``Font``.
     """
     name = profile_name or read_default_konsole_profile_name()
+    if profile_name is None:
+        ensure_konsolerc_default_profile(name)
     bold_value = "true" if bold_intense else "false"
     path = konsole_dir() / f"{name}.profile"
     if not path.is_file():
@@ -300,6 +334,11 @@ def patch_konsole_profile_color_scheme(
         if font:
             appearance["Font"] = font
         cfg["Appearance"] = appearance
+        if cursor is not None:
+            cfg["Cursor Options"] = {
+                "UseCustomCursorColor": "true",
+                "CustomCursorColor": _rgb_csv(cursor),
+            }
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", encoding="utf-8") as fh:
             cfg.write(fh, space_around_delimiters=False)
@@ -309,6 +348,9 @@ def patch_konsole_profile_color_scheme(
         text = _replace_section_kv(text, "Appearance", "BoldIntenseColors", bold_value)
         if font:
             text = _replace_section_kv(text, "Appearance", "Font", font)
+        if cursor is not None:
+            text = _replace_section_kv(text, "Cursor Options", "UseCustomCursorColor", "true")
+            text = _replace_section_kv(text, "Cursor Options", "CustomCursorColor", _rgb_csv(cursor))
         tmp = path.with_suffix(path.suffix + ".plasmacolorizer.tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
@@ -332,78 +374,45 @@ def _konsole_profile_uses_stale_scheme(profile_name: str | None = None) -> bool:
     return scheme in ("MaterialYou", "MaterialYouAlt")
 
 
-def _konsoleprofile_toggle() -> tuple[bool, str]:
-    """Briefly apply mirror scheme so Konsole reloads colours from disk."""
-    exe = shutil.which("konsoleprofile")
-    if not exe:
-        return False, "konsoleprofile not in PATH"
-    try:
-        subprocess.run(
-            [exe, f"ColorScheme={KONSOLE_SCHEME_ALT_ID}"],
-            check=False,
-            capture_output=True,
-            timeout=4,
-        )
-        subprocess.run(
-            [exe, f"ColorScheme={KONSOLE_SCHEME_ID}"],
-            check=False,
-            capture_output=True,
-            timeout=4,
-        )
-        return True, "konsoleprofile scheme toggle OK"
-    except OSError as exc:
-        return False, f"konsoleprofile: {exc}"
-
-
 def reload_open_konsole_sessions(profile_name: str | None = None) -> tuple[bool, str]:
-    """Reload colours on open Konsole windows by re-applying the profile via DBus."""
+    """Reload colours in open Konsole windows.
+
+    For every session on the themed profile, switch to the mirror profile and
+    back over DBus; Konsole re-reads the profile and its colour scheme. Sessions
+    on any other profile are left alone. Sessions stuck on the mirror profile
+    (from older versions) are moved back. Uses ``gdbus`` so it is thread-safe.
+    """
     profile = profile_name or read_default_konsole_profile_name()
-    alt_profile = KONSOLE_SCHEME_ALT_ID
-    parts: list[str] = []
-    ok_any = False
-    try:
-        import dbus  # type: ignore
-
-        bus = dbus.SessionBus()
-        services = [
-            s for s in (bus.list_names() or [])
-            if "org.kde.konsole" in str(s)
-        ]
-        if not services:
-            kp_ok, kp_msg = _konsoleprofile_toggle()
-            parts.append(kp_msg)
-            return kp_ok, "; ".join(parts)
-        count = 0
-        for service in services:
-            try:
-                obj = bus.get_object(str(service), "/")
-                iface = dbus.Interface(obj, "org.freedesktop.DBus.Introspectable")
-                intro = iface.Introspect()
-            except Exception:  # noqa: BLE001
+    alt = KONSOLE_SCHEME_ALT_ID
+    services = [n for n in dbus_cli.list_names() if n.startswith("org.kde.konsole")]
+    if not services:
+        return True, "no open Konsole windows"
+    reloaded = skipped = failed = 0
+    for service in services:
+        for node in dbus_cli.child_nodes(service, "/Sessions"):
+            path = f"/Sessions/{node}"
+            ok, out = dbus_cli.gdbus_call(service, path, "org.kde.konsole.Session.profile")
+            current = dbus_cli.parse_string(out) if ok else None
+            if current not in (profile, alt):
+                skipped += 1
                 continue
-            for match in re.finditer(r'object path="(/Sessions/\d+)"', intro):
-                session_path = match.group(1)
-                try:
-                    session = bus.get_object(str(service), session_path)
-                    siface = dbus.Interface(session, "org.kde.konsole.Session")
-                    current = str(siface.profile())
-                    new_profile = alt_profile if current == profile else profile
-                    siface.setProfile(new_profile)
-                    count += 1
-                except Exception:  # noqa: BLE001
-                    continue
-        if count:
-            ok_any = True
-            parts.append(f"reloaded {count} Konsole session(s)")
-    except Exception as exc:  # noqa: BLE001
-        parts.append(f"DBus: {exc}")
-
-    kp_ok, kp_msg = _konsoleprofile_toggle()
-    parts.append(kp_msg)
-    ok_any = ok_any or kp_ok
-    if not ok_any and not parts:
-        return True, "no Konsole sessions updated"
-    return ok_any, "; ".join(parts)
+            steps = [alt, profile] if current == profile else [profile]
+            if all(
+                dbus_cli.gdbus_call(
+                    service, path, "org.kde.konsole.Session.setProfile",
+                    dbus_cli.gvariant_str(step),
+                )[0]
+                for step in steps
+            ):
+                reloaded += 1
+            else:
+                failed += 1
+    parts = [f"reloaded {reloaded} Konsole session(s)"]
+    if skipped:
+        parts.append(f"{skipped} on other profiles left alone")
+    if failed:
+        parts.append(f"{failed} failed")
+    return failed == 0, ", ".join(parts)
 
 
 def apply_konsole_scheme(
@@ -415,6 +424,7 @@ def apply_konsole_scheme(
     foreground_override: tuple[int, int, int] | None = None,
     bold_intense: bool = True,
     font: str | None = None,
+    cursor: tuple[int, int, int] | None = None,
 ) -> tuple[bool, str]:
     """Write colorscheme, patch default profile, and reload open Konsole windows."""
     parts: list[str] = []
@@ -430,6 +440,7 @@ def apply_konsole_scheme(
             profile_name,
             bold_intense=bold_intense,
             font=font,
+            cursor=cursor,
         )
         parts.append(f"profile {prof.name}")
     except OSError as exc:

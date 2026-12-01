@@ -10,6 +10,7 @@ next launch (Alacritty reloads live).
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -97,6 +98,7 @@ def _apply_konsole(pal: MaterialPalette, settings: TerminalSettings) -> tuple[bo
         foreground_override=_override_rgb(settings.foreground_override),
         bold_intense=colors.bold_intense,
         font=font,
+        cursor=colors.cursor,
     )
 
 
@@ -205,17 +207,56 @@ def render_alacritty_theme(colors: ResolvedTerminalColors) -> str:
     return "\n\n".join(lines) + "\n"
 
 
+_TOML_TABLE_RE = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
+_TOML_IMPORT_RE = re.compile(r"^(\s*import\s*=\s*\[)", re.MULTILINE)
+
+
 def _ensure_alacritty_import(main_toml: Path, theme_path: Path) -> None:
-    import_line = f'import = ["{theme_path}"]'
+    """Add ``theme_path`` to Alacritty's ``[general] import`` list.
+
+    Appending ``import = [...]`` to the end of the file (the old behaviour)
+    put it inside whichever table came last, e.g. ``[font] import``, so the
+    theme never loaded. Alacritty ≥ 0.14 reads ``[general] import``; older
+    versions read a top-level ``import``, which is reused when present.
+    """
+    entry = f'"{theme_path}"'
     if not main_toml.is_file():
-        main_toml.write_text(import_line + "\n", encoding="utf-8")
+        main_toml.write_text(f"[general]\nimport = [{entry}]\n", encoding="utf-8")
         return
     text = main_toml.read_text(encoding="utf-8", errors="replace")
     if str(theme_path) in text:
         return
-    prefix = "" if (not text or text.endswith("\n")) else "\n"
-    with main_toml.open("a", encoding="utf-8") as fh:
-        fh.write(f"{prefix}{import_line}\n")
+    lines = text.splitlines(keepends=True)
+
+    # 1. An existing import array (top level or [general]): prepend our entry so
+    #    the user's own imports, loaded later, still win where they overlap.
+    table = ""
+    for i, line in enumerate(lines):
+        m = _TOML_TABLE_RE.match(line)
+        if m:
+            table = m.group(1).strip()
+            continue
+        if table in ("", "general") and _TOML_IMPORT_RE.match(line):
+            lines[i] = _TOML_IMPORT_RE.sub(lambda mm: f"{mm.group(1)}{entry}, ", line, count=1)
+            lines[i] = lines[i].replace(f"{entry}, ]", f"{entry}]")
+            main_toml.write_text("".join(lines), encoding="utf-8")
+            return
+
+    # 2. A [general] table: add the key right under its header.
+    for i, line in enumerate(lines):
+        m = _TOML_TABLE_RE.match(line)
+        if m and m.group(1).strip() == "general":
+            lines.insert(i + 1, f"import = [{entry}]\n")
+            main_toml.write_text("".join(lines), encoding="utf-8")
+            return
+
+    # 3. No [general]: add one before the first table, after any top-level keys.
+    first_table = next((i for i, ln in enumerate(lines) if _TOML_TABLE_RE.match(ln)), len(lines))
+    block = f"[general]\nimport = [{entry}]\n\n"
+    if first_table > 0 and not lines[first_table - 1].endswith("\n"):
+        block = "\n" + block
+    lines.insert(first_table, block)
+    main_toml.write_text("".join(lines), encoding="utf-8")
 
 
 def _apply_alacritty(pal: MaterialPalette, settings: TerminalSettings) -> tuple[bool, str]:

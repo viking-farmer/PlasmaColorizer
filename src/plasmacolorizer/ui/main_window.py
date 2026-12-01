@@ -166,6 +166,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(log_tab, "Log")
         self.setCentralWidget(tabs)
         self._loading_settings = False
+        self._update_terminal_apply_label()
 
         self._append_log(
             "Ready.\n"
@@ -454,11 +455,11 @@ class MainWindow(QMainWindow):
         scheme_box.setLayout(scheme_layout)
         layout.addWidget(scheme_box)
 
-        self._apply_konsole_scheme = QCheckBox("Apply palette to Konsole (default profile)")
+        self._apply_konsole_scheme = QCheckBox("Theme terminal on apply (Konsole)")
         self._apply_konsole_scheme.setChecked(True)
         self._apply_konsole_scheme.setToolTip(
-            "Writes ~/.local/share/konsole/PlasmaColorizer.colorscheme and updates the "
-            "default profile from konsolerc when you apply a palette."
+            "Applies the palette to the terminal chosen on the Terminal tab, using the "
+            "font / opacity / colour choices currently shown there."
         )
         self._apply_konsole_scheme.toggled.connect(self._save_app_settings_from_ui)
         layout.addWidget(self._apply_konsole_scheme)
@@ -1150,6 +1151,8 @@ class MainWindow(QMainWindow):
         self._append_log("[auto] Re-applying palette for new wallpaper…")
         self._suppress_apply_dialogs = True
         self._on_generate()
+        if self._thread is None or not self._thread.isRunning():
+            self._suppress_apply_dialogs = False  # didn't start; don't hide the next manual result
 
     def _start_preview_palette(self, src: str) -> None:
         if self._thread is not None and self._thread.isRunning():
@@ -1279,6 +1282,7 @@ class MainWindow(QMainWindow):
 
         self._set_color_tab_busy(True)
         self._save_app_settings_from_ui()
+        self._save_terminal_settings_for_apply()
         self._append_log("Applying palette to Plasma files (respecting mapping choices)…")
 
         busy = QProgressDialog(self)
@@ -1335,6 +1339,7 @@ class MainWindow(QMainWindow):
 
         self._set_color_tab_busy(True)
         self._save_app_settings_from_ui()
+        self._save_terminal_settings_for_apply()
         self._append_log("Generating: quantize, build palette, write .colors, update kdeglobals.")
 
         busy = QProgressDialog(self)
@@ -1469,6 +1474,9 @@ class MainWindow(QMainWindow):
     def _on_worker_failed(self, message: str) -> None:
         self._close_busy()
         self._append_log(f"Error: {message}")
+        if self._suppress_apply_dialogs:
+            self._suppress_apply_dialogs = False  # automatic re-apply: log only
+            return
         QMessageBox.critical(self, "PlasmaColorizer", message)
 
     # ----------------------------------------------------------- shutdown
@@ -1483,12 +1491,15 @@ class MainWindow(QMainWindow):
             self._last_apply_timer.stop()
         thread = self._thread
         if thread is not None and thread.isRunning():
-            self._logger.info("closeEvent: stopping worker thread")
-            thread.quit()
-            if not thread.wait(3000):
-                self._logger.warning("closeEvent: worker thread did not quit in 3s; terminating")
-                thread.terminate()
-                thread.wait(1000)
+            # Never kill a worker mid-apply (it may be writing kdeglobals or
+            # restarting plasmashell). Hide now; close once it finishes.
+            self._logger.info("closeEvent: apply still running; closing when it finishes")
+            if not getattr(self, "_close_when_idle", False):
+                self._close_when_idle = True
+                thread.finished.connect(self.close)
+            self.hide()
+            event.ignore()
+            return
         self._logger.info("closeEvent: accepting close")
         super().closeEvent(event)
 
@@ -1526,6 +1537,7 @@ class MainWindow(QMainWindow):
                 model = self._term_combo.model()
                 model.item(idx).setEnabled(False)
         self._term_combo.currentIndexChanged.connect(self._term_update_preview)
+        self._term_combo.currentIndexChanged.connect(self._update_terminal_apply_label)
         term_form.addRow("Terminal", self._term_combo)
         term_box.setLayout(term_form)
         root.addWidget(term_box)
@@ -1742,6 +1754,17 @@ class MainWindow(QMainWindow):
                     "QToolButton { background: #2a2a32; border: 1px solid #444; "
                     "border-radius: 4px; }"
                 )
+
+    def _save_terminal_settings_for_apply(self) -> None:
+        """Applies theme the terminal from saved settings; make them match the tab."""
+        if self._apply_konsole_scheme.isChecked() and hasattr(self, "_term_combo"):
+            save_terminal_settings(self._term_settings_from_fields())
+
+    def _update_terminal_apply_label(self, *_args: object) -> None:
+        if not hasattr(self, "_term_combo"):
+            return
+        label = self._term_combo.currentText().split(" (")[0] or "Konsole"
+        self._apply_konsole_scheme.setText(f"Theme terminal on apply ({label})")
 
     def _term_settings_from_fields(self) -> TerminalSettings:
         font_family = ""
@@ -2443,6 +2466,19 @@ class MainWindow(QMainWindow):
             conky_presets.apply_panel_opacity_to_running(opacity)
         except (OSError, RuntimeError) as exc:  # best-effort live preview
             self._append_log(f"Panel transparency: live update failed: {exc}")
+        # Persist (debounced) so restarts and login autostart keep the value.
+        if not hasattr(self, "_conky_opacity_save_timer"):
+            self._conky_opacity_save_timer = QTimer(self)
+            self._conky_opacity_save_timer.setSingleShot(True)
+            self._conky_opacity_save_timer.setInterval(600)
+            self._conky_opacity_save_timer.timeout.connect(self._save_conky_panel_opacity)
+        self._conky_opacity_save_timer.start()
+
+    def _save_conky_panel_opacity(self) -> None:
+        value = self._conky_panel_transparency.value()
+        s = load_conky_settings()
+        s.conky_panel_opacity = max(0.0, min(1.0, 1.0 - value / 100.0))
+        save_conky_settings(s)
 
     def _refresh_system_style_lock(self) -> None:
         """When the chosen theme forces a system widget style, lock the user combo to it."""

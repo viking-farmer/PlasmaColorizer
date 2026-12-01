@@ -27,7 +27,7 @@ from plasmacolorizer.conky import presets as conky_presets
 
 
 def stop_all_conky(*, aggressive: bool = True) -> list[str]:
-    """Stop bundled presets and, if ``aggressive``, any remaining ``conky`` PIDs."""
+    """Stop bundled presets and, if ``aggressive``, orphaned PlasmaColorizer Conkys."""
     notes: list[str] = []
     conky_presets.stop_all_presets()
     notes.append("stopped bundled PlasmaColorizer Conky presets")
@@ -39,13 +39,41 @@ def stop_all_conky(*, aggressive: bool = True) -> list[str]:
                 pf.unlink()
             except OSError:
                 pass
-    if aggressive and shutil.which("pkill"):
-        try:
-            subprocess.run(["pkill", "-x", "conky"], check=False, timeout=4)
-            notes.append("pkill -x conky")
-        except (OSError, subprocess.SubprocessError) as exc:
-            notes.append(f"pkill conky failed: {exc}")
+    if aggressive:
+        killed = _kill_orphan_plasmacolorizer_conkys()
+        if killed:
+            notes.append(f"stopped {len(killed)} orphaned PlasmaColorizer Conky process(es)")
     return notes
+
+
+def _kill_orphan_plasmacolorizer_conkys() -> list[int]:
+    """SIGTERM ``conky`` processes running one of *our* rendered configs.
+
+    The old ``pkill -x conky`` also killed Conky panels the user runs with
+    their own configs. Only processes whose command line points into
+    PlasmaColorizer's rendered-config folder are touched here.
+    """
+    marker = str(conky_presets.rendered_dir())
+    killed: list[int] = []
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            if (proc / "comm").read_text(encoding="utf-8").strip() != "conky":
+                continue
+            cmdline = (proc / "cmdline").read_bytes().replace(b"\0", b" ").decode(
+                "utf-8", errors="replace",
+            )
+        except OSError:
+            continue
+        if marker not in cmdline:
+            continue
+        try:
+            os.kill(int(proc.name), signal.SIGTERM)
+            killed.append(int(proc.name))
+        except OSError:
+            continue
+    return killed
 
 
 def disable_conky_autostart() -> str:

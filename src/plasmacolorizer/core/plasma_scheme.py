@@ -39,6 +39,7 @@ from plasmacolorizer.core.component_colors import (
     apply_component_color_overrides as _apply_component_color_overrides,
     overrides_from_settings_dict,
 )
+from plasmacolorizer.core.dbus_cli import gdbus_call as _gdbus_call
 from plasmacolorizer.core.dolphin_prefs import (
     dolphin_cohesion_warnings,
     patch_dolphin_follow_system_colorscheme,
@@ -1652,30 +1653,6 @@ def plasmashell_process_running() -> bool:
         return check.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
-
-
-def _gdbus_call(
-    dest: str, path: str, method: str, *args: str, timeout_s: float = 5.0,
-) -> tuple[bool, str]:
-    """Call a session-bus method through the ``gdbus`` CLI.
-
-    Used instead of dbus-python for everything that runs after an apply, so it
-    is safe from worker threads (dbus-python's shared connection is not).
-    """
-    exe = shutil.which("gdbus")
-    if not exe:
-        return False, "gdbus not found in PATH"
-    cmd = [
-        exe, "call", "--session", "--dest", dest, "--object-path", path,
-        "--method", method, "--timeout", str(max(1, int(timeout_s))), *args,
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 2)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, str(exc)
-    if proc.returncode == 0:
-        return True, proc.stdout.strip()
-    return False, (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200]
 
 
 def plasmashell_dbus_ready() -> bool:

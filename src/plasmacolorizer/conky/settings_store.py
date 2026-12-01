@@ -214,11 +214,24 @@ def load_conky_settings() -> ConkySettings:
 
 
 def save_conky_settings(settings: ConkySettings) -> Path:
+    """Merge Conky keys into the shared ``settings.json``.
+
+    The file also holds the Colorizer / daemon settings (``AppSettings``);
+    writing only the Conky keys used to reset all of those to defaults.
+    """
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    merged: dict[str, Any] = {}
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            merged = existing
+    except (OSError, ValueError):
+        pass
+    merged.update(settings.to_json_dict())
     tmp = path.with_suffix(".tmp")
     tmp.write_text(
-        json.dumps(settings.to_json_dict(), indent=2) + "\n",
+        json.dumps(merged, indent=2) + "\n",
         encoding="utf-8",
     )
     os.replace(tmp, path)

@@ -38,17 +38,18 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] "Restart Plasma shell afterward" is no longer needed for colours (default already off; uncheck it in the UI if it is on)
 - [ ] Later (step 6): remove or move the restart option to a Troubleshooting tab
 
-## Step 5 — Terminals / Dolphin / Conky
+## Step 5 — Terminals / Dolphin / Conky (branch `fix/settings-sync-and-detection`)
 
-- [ ] Konsole live reload: session regex never matches introspection output; fallback reports OK falsely and can switch sessions to the wrong profile
-- [ ] Konsole: set `DefaultProfile=` in konsolerc when missing
-- [ ] Konsole ignores the cursor/accent override
-- [ ] Alacritty `import` appended at end of file lands in the last TOML table; use `[general] import`
-- [ ] Apply uses *saved* terminal settings, not the Terminal tab's current values; picking kitty silently stops Konsole theming
-- [ ] Dolphin: verify `ColorScheme=*` vs deleting the key
-- [ ] `recover.py` `pkill -x conky` kills non-PlasmaColorizer Conkys
-- [ ] Conky transparency slider isn't persisted
-- [ ] Minor: `_suppress_apply_dialogs` can stick; modal errors on auto re-apply; `terminate()` on close
+- [x] Konsole live reload rewritten (`gdbus`): finds sessions via `/Sessions` child nodes, toggles only sessions on the themed profile (mirror → back), restores sessions stuck on the mirror, reports honestly; old `konsoleprofile` fallback (no-op outside a Konsole tty) removed — **needs live confirmation with an open Konsole window**
+- [x] Konsole: writes `[Desktop Entry] DefaultProfile=` in konsolerc when missing
+- [x] Konsole cursor uses the palette / accent override (`[Cursor Options] UseCustomCursorColor`, `CustomCursorColor`) like the other terminals
+- [x] Alacritty import goes into `[general] import` (or an existing import array) instead of the last TOML table
+- [x] Applies use the Terminal tab's current values; checkbox renamed "Theme terminal on apply (<terminal>)"
+- [x] Dolphin: removes `[UiSettings] ColorScheme` (= follow system) instead of writing `*`
+- [x] Recover only stops PlasmaColorizer's own Conkys (matched by rendered-config path), not every `conky`
+- [x] Conky transparency slider is saved (debounced)
+- [x] **New find:** saving any Conky setting overwrote the shared `settings.json` and reset all Colorizer settings + the applied-wallpaper marker → now merges
+- [x] Minor: auto re-apply flag can't stick; auto re-apply errors log instead of a modal; closing during an apply waits instead of `terminate()`
 
 ## Step 6 — Interface
 
