@@ -66,7 +66,7 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] **Bug fixes found along the way:** swatch / component / terminal colour buttons had invalid stylesheets (`}}` in non-f-strings); `&` in group titles rendered as "_" ("Font & transparency", "Generated palette & scheme mapping"); `QDoubleSpinBox` unstyled; Terminal preview didn't refresh after a palette preview
 - [x] App stylesheet now built from Material roles of the palette shown in the swatches (light palette → light app); restyles on preview / apply / watcher apply / pinned swatch; contrast ≥ 4.5:1 tested for text, buttons and selection; original dark skin until the first palette loads
 - [x] Conky tab reorganized: Panels → Appearance → Data sources → Shortcuts widget → Custom template (collapsed); now scrollable (was squeezed); settings autosave and refresh only the affected running panels; duplicate Recover button removed (Troubleshooting tab); themed scrollbars; unreadable link colours replaced by plain text
-- [ ] Screen index → list of monitor names
+- [~] ~~Screen index → list of monitor names~~ — skipped by user decision (2026-12-01); single-monitor setup
 
 ## Conky pass (branch `feat/ui-cleanup`)
 
