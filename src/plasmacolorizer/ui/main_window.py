@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QPoint, QSize, Qt, QThread, QTimer, QUrl
-from PyQt6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont
+from PyQt6.QtGui import QColor, QCloseEvent, QDesktopServices, QFont, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -49,8 +50,9 @@ from plasmacolorizer.conky.weather_locations import WEATHER_PRESETS
 from plasmacolorizer.conky.settings_store import (
     ConkyShortcut,
     ConkySettings,
-    default_conky_shortcuts,
+    SHORTCUT_SETS,
     load_conky_settings,
+    normalize_shortcut_set,
     save_conky_settings,
 )
 from plasmacolorizer.conky.templating import render_template
@@ -102,7 +104,6 @@ from plasmacolorizer.core.terminal_settings import (
 )
 from plasmacolorizer.ui.component_color_dialog import ComponentColorDialog
 from plasmacolorizer.workers import (
-    ApplyPaletteWorker,
     GeocodeSearchWorker,
     GenerateSchemeWorker,
     PreviewPaletteWorker,
@@ -163,6 +164,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(color_tab, "Colorizer")
         tabs.addTab(terminal_tab, "Terminal")
         tabs.addTab(conky_tab, "Conky")
+        tabs.addTab(self._troubleshoot_page, "Troubleshooting")
         tabs.addTab(log_tab, "Log")
         self.setCentralWidget(tabs)
         self._loading_settings = False
@@ -170,10 +172,9 @@ class MainWindow(QMainWindow):
 
         self._append_log(
             "Ready.\n"
-            "  - Autodetect + preview runs once when the window opens (Plasma wallpaper for the screen index).\n"
-            "  - Detect / Override / Preview palette: change the image any time (no disk writes until you apply).\n"
-            "  - Click swatches to pick colors (KDE’s dialog often includes a screen dropper).\n"
-            "  - Adjust accent / emphasis / links, then Apply — or Generate and apply in one step.\n"
+            "  - The Plasma wallpaper is detected and previewed when the window opens.\n"
+            "  - The preview updates by itself when you change the image, style, contrast or light/dark.\n"
+            "  - Click Apply to write the colours; click a swatch to pin your own colour.\n"
             f"  - A detailed log is written to {self._log_file}"
         )
         if plasma_scheme.theme_plasmarc_has_breaking_sections():
@@ -192,40 +193,133 @@ class MainWindow(QMainWindow):
     # --- Colorizer tab -------------------------------------------------
     def _build_color_tab(self) -> QWidget:
         content = QWidget()
+        content.setObjectName("scrollContent")
         layout = QVBoxLayout(content)
         layout.setSpacing(14)
 
-        box = QGroupBox("Wallpaper and extraction")
-        form = QFormLayout()
+        # ── Wallpaper ─────────────────────────────────────────────────────
+        wall_box = QGroupBox("Wallpaper")
+        wall_row = QHBoxLayout(wall_box)
+        wall_row.setSpacing(14)
+        self._wall_thumb = QLabel()
+        self._wall_thumb.setObjectName("wallThumb")
+        self._wall_thumb.setFixedSize(208, 117)
+        self._wall_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._wall_thumb.setText("No image")
+        wall_row.addWidget(self._wall_thumb)
+
+        wall_right = QVBoxLayout()
         self._path_display = QLineEdit()
         self._path_display.setReadOnly(True)
-        self._path_display.setPlaceholderText("Detected wallpaper path appears here")
+        self._path_display.setPlaceholderText("Detecting the Plasma wallpaper…")
+        self._path_display.textChanged.connect(self._update_wallpaper_thumbnail)
+        wall_right.addWidget(self._path_display)
 
+        # The Override path is still a line edit (saved in settings), but it is
+        # driven by the buttons below rather than typed into.
         self._manual_path = QLineEdit()
-        self._manual_path.setPlaceholderText("Optional: explicit image path override")
-
-        path_row = QHBoxLayout()
-        path_row.addWidget(self._path_display, 1)
-        btn_detect = QPushButton("Detect")
-        btn_detect.setObjectName("secondary")
-        btn_detect.clicked.connect(self._on_detect_wallpaper)
-        path_row.addWidget(btn_detect)
-        form.addRow("Current", path_row)
-        form.addRow("Override", self._manual_path)
+        self._manual_path.setVisible(False)
         self._manual_path.editingFinished.connect(self._on_override_path_changed)
 
+        wall_btns = QHBoxLayout()
+        choose_btn = QPushButton("Choose image…")
+        choose_btn.setObjectName("secondary")
+        choose_btn.setToolTip(
+            "Use a specific image instead of the Plasma wallpaper. "
+            "Automatic updates pause while an image is chosen."
+        )
+        choose_btn.clicked.connect(self._on_choose_override_image)
+        self._use_plasma_btn = QPushButton("Use Plasma wallpaper")
+        self._use_plasma_btn.setObjectName("secondary")
+        self._use_plasma_btn.setToolTip("Forget the chosen image and follow the Plasma wallpaper again.")
+        self._use_plasma_btn.clicked.connect(self._on_use_plasma_wallpaper)
+        wall_btns.addWidget(choose_btn)
+        wall_btns.addWidget(self._use_plasma_btn)
+        wall_btns.addStretch(1)
+        wall_btns.addWidget(QLabel("Screen"))
         self._monitor = QSpinBox()
         self._monitor.setRange(0, 16)
         self._monitor.setValue(0)
+        self._monitor.setToolTip("Which screen's wallpaper to follow (0 = first screen).")
         self._monitor.valueChanged.connect(self._save_app_settings_from_ui)
+        self._monitor.valueChanged.connect(self._on_palette_option_changed)
+        wall_btns.addWidget(self._monitor)
+        wall_right.addLayout(wall_btns)
+
+        self._override_note = QLabel()
+        self._override_note.setObjectName("hint")
+        self._override_note.setWordWrap(True)
+        wall_right.addWidget(self._override_note)
+        wall_right.addStretch(1)
+        wall_row.addLayout(wall_right, 1)
+        layout.addWidget(wall_box)
+
+        # ── Palette ───────────────────────────────────────────────────────
+        pal_box = QGroupBox("Palette")
+        pal_layout = QVBoxLayout(pal_box)
+        pal_layout.setSpacing(10)
+
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(12)
+        self._swatch_buttons: list[QToolButton] = []
+        self._swatch_hex_labels: list[QLabel] = []
+        for key in _SWATCH_KEYS:
+            btn = QToolButton()
+            btn.setFixedSize(64, 40)
+            btn.setAutoRaise(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(
+                f"{key} — click to open the color dialog. "
+                "On Plasma, the system picker often includes a screen color dropper. "
+                "Right-click to reset this swatch."
+            )
+            btn.clicked.connect(lambda checked=False, k=key: self._edit_swatch_color(k))
+            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            btn.customContextMenuRequested.connect(
+                lambda pos, k=key, b=btn: self._on_swatch_context_menu(k, b.mapToGlobal(pos))
+            )
+            self._swatch_buttons.append(btn)
+            cell = QVBoxLayout()
+            cell.setSpacing(2)
+            cell.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+            hex_label = QLabel("—")
+            hex_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            hex_label.setObjectName("swatchHex")
+            hex_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self._swatch_hex_labels.append(hex_label)
+            cell.addWidget(hex_label)
+            name_label = QLabel(key)
+            name_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            name_label.setObjectName("swatchName")
+            cell.addWidget(name_label)
+            sw_row.addLayout(cell)
+        sw_row.addStretch(1)
+        reset_sw = QPushButton("Reset swatches")
+        reset_sw.setObjectName("secondary")
+        reset_sw.setToolTip("Unpin all manually chosen swatch colours.")
+        reset_sw.clicked.connect(self._on_reset_swatches)
+        sw_row.addWidget(reset_sw, 0, Qt.AlignmentFlag.AlignTop)
+        pal_layout.addLayout(sw_row)
+        sw_hint = QLabel(
+            "Click a swatch to pin your own colour (gold border = pinned; it stays on "
+            "new wallpapers). Right-click a swatch to unpin it."
+        )
+        sw_hint.setObjectName("hint")
+        sw_hint.setWordWrap(True)
+        pal_layout.addWidget(sw_hint)
 
         self._quality = QSpinBox()
         self._quality.setRange(1, 10)
         self._quality.setValue(4)
-        self._quality.setToolTip("Quantizer quality: higher = more sampling work")
+        self._quality.setToolTip(
+            "Pixel sampling step when extracting colours: 1 = every pixel (slowest), "
+            "higher = faster. 4 is plenty for wallpapers."
+        )
+        self._quality.valueChanged.connect(self._on_palette_option_changed)
 
         self._dark_combo = QComboBox()
-        self._dark_combo.addItems(["Follow KDE", "Force dark", "Force light"])
+        self._dark_combo.addItems(["Follow KDE", "Dark", "Light"])
+        self._dark_combo.currentIndexChanged.connect(self._on_palette_option_changed)
 
         self._style_combo = QComboBox()
         for key, (label, desc, _cls) in PALETTE_STYLES.items():
@@ -256,55 +350,114 @@ class MainWindow(QMainWindow):
         self._style_combo.currentIndexChanged.connect(self._on_palette_option_changed)
         self._contrast_slider.sliderReleased.connect(self._on_palette_option_changed)
 
-        form.addRow("Screen index", self._monitor)
-        form.addRow("Quantizer quality", self._quality)
-        form.addRow("Light / dark", self._dark_combo)
-        form.addRow("Palette style", self._style_combo)
-        form.addRow("Contrast", contrast_row)
+        pal_form = QFormLayout()
+        pal_form.addRow("Light / dark", self._dark_combo)
+        pal_form.addRow("Palette style", self._style_combo)
+        pal_form.addRow("Contrast", contrast_row)
+        pal_layout.addLayout(pal_form)
+        layout.addWidget(pal_box)
 
-        box.setLayout(form)
-        layout.addWidget(box)
-
-        scheme_box = QGroupBox("Generated palette & scheme mapping")
-        scheme_layout = QVBoxLayout()
-        scheme_layout.setSpacing(10)
-
-        sw_row = QHBoxLayout()
-        sw_row.addWidget(QLabel("Swatches:"))
-        self._swatch_buttons: list[QToolButton] = []
-        for key in _SWATCH_KEYS:
-            btn = QToolButton()
-            btn.setMinimumSize(48, 30)
-            btn.setMaximumHeight(34)
-            btn.setAutoRaise(True)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip(
-                f"{key} — click to open the color dialog. "
-                "On Plasma, the system picker often includes a screen color dropper. "
-                "Right-click to reset this swatch."
-            )
-            btn.clicked.connect(lambda checked=False, k=key: self._edit_swatch_color(k))
-            btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            btn.customContextMenuRequested.connect(
-                lambda pos, k=key, b=btn: self._on_swatch_context_menu(k, b.mapToGlobal(pos))
-            )
-            self._swatch_buttons.append(btn)
-            sw_row.addWidget(btn)
-        reset_sw = QPushButton("Reset swatches")
-        reset_sw.setObjectName("secondary")
-        reset_sw.setToolTip("Clear all manual swatch colors (back to generated preview).")
-        reset_sw.clicked.connect(self._on_reset_swatches)
-        sw_row.addWidget(reset_sw)
-        sw_row.addStretch(1)
-        scheme_layout.addLayout(sw_row)
-        sw_hint = QLabel(
-            "Click a swatch to choose a color (native dialog; KDE often provides a dropper). "
-            "Overrides apply when you use Apply or Generate."
+        # ── Apply ─────────────────────────────────────────────────────────
+        apply_row = QHBoxLayout()
+        self._apply_btn = QPushButton("Apply")
+        self._apply_btn.setObjectName("primary")
+        self._apply_btn.setMinimumWidth(160)
+        self._apply_btn.setToolTip(
+            "Write the colour scheme for the image above and refresh KDE, the panel, "
+            "the terminal and running Conkys."
         )
-        sw_hint.setWordWrap(True)
-        scheme_layout.addWidget(sw_hint)
+        self._apply_btn.clicked.connect(self._on_generate)
+        apply_row.addWidget(self._apply_btn)
+        self._apply_status = QLabel()
+        self._apply_status.setObjectName("hint")
+        self._apply_status.setWordWrap(True)
+        apply_row.addWidget(self._apply_status, 1)
+        layout.addLayout(apply_row)
 
+        # ── Also theme ────────────────────────────────────────────────────
+        targets_box = QGroupBox("Also theme")
+        targets_layout = QVBoxLayout(targets_box)
+        self._apply_konsole_scheme = QCheckBox("Theme terminal on apply (Konsole)")
+        self._apply_konsole_scheme.setChecked(True)
+        self._apply_konsole_scheme.setToolTip(
+            "Applies the palette to the terminal chosen on the Terminal tab, using the "
+            "font / opacity / colour choices currently shown there."
+        )
+        self._apply_konsole_scheme.toggled.connect(self._save_app_settings_from_ui)
+        targets_layout.addWidget(self._apply_konsole_scheme)
+
+        self._dolphin_follow_system = QCheckBox("Dolphin follows the system colour scheme")
+        self._dolphin_follow_system.setChecked(True)
+        self._dolphin_follow_system.setToolTip(
+            "Removes Dolphin's own colour-scheme setting so it follows the global Plasma "
+            "scheme instead of a per-app pin (e.g. MaterialYouDark)."
+        )
+        self._dolphin_follow_system.toggled.connect(self._save_app_settings_from_ui)
+        targets_layout.addWidget(self._dolphin_follow_system)
+
+        layout.addWidget(targets_box)
+
+        # ── Automatic updates ─────────────────────────────────────────────
+        auto_box = QGroupBox("Automatic updates")
+        auto_layout = QVBoxLayout(auto_box)
+        self._auto_mode_combo = QComboBox()
+        self._auto_mode_combo.addItem("Off — only when I click Apply", "off")
+        self._auto_mode_combo.addItem("While PlasmaColorizer is open", "app")
+        self._auto_mode_combo.addItem("Always — background watcher, also after login", "always")
+        self._auto_mode_combo.setToolTip(
+            "Re-apply automatically when the Plasma wallpaper changes. "
+            "Paused while a specific image is chosen."
+        )
+        self._auto_mode_combo.currentIndexChanged.connect(self._on_auto_mode_changed)
+        auto_form = QFormLayout()
+        auto_form.addRow("When the wallpaper changes", self._auto_mode_combo)
+        auto_layout.addLayout(auto_form)
+        # The two checkboxes stay as the underlying state (settings, watcher
+        # logic and tests use them); the combo above is the only visible control.
+        self._auto_apply_wallpaper = QCheckBox("Automatically re-apply when wallpaper changes")
+        self._auto_apply_wallpaper.setChecked(True)
+        self._auto_apply_wallpaper.setToolTip(
+            "While PlasmaColorizer is open, poll the Plasma wallpaper every 30s and run "
+            "re-apply when it changes (paused while a chosen image is set)."
+        )
+        self._auto_apply_wallpaper.toggled.connect(self._save_app_settings_from_ui)
+
+        self._wallpaper_daemon = QCheckBox("Run wallpaper watcher at login (background daemon)")
+        self._wallpaper_daemon.setChecked(False)
+        self._wallpaper_daemon.setToolTip(
+            "Installs ~/.config/autostart/plasmacolorizer-daemon.desktop and polls the "
+            "Plasma wallpaper every few seconds — even when this window is closed."
+        )
+        self._wallpaper_daemon.toggled.connect(self._on_wallpaper_daemon_toggled)
+
+        daemon_row = QHBoxLayout()
+        self._daemon_status = QLabel()
+        self._daemon_status.setWordWrap(True)
+        restart_daemon = QPushButton("Restart watcher")
+        restart_daemon.setObjectName("secondary")
+        restart_daemon.clicked.connect(self._on_restart_wallpaper_daemon)
+        self._restart_watcher_btn = restart_daemon
+        self._daemon_status.setObjectName("hint")
+        daemon_row.addWidget(self._daemon_status, 1)
+        daemon_row.addWidget(restart_daemon)
+        auto_layout.addLayout(daemon_row)
+
+        layout.addWidget(auto_box)
+
+        # ── Advanced (collapsed) ──────────────────────────────────────────
+        self._advanced_toggle = QToolButton()
+        self._advanced_toggle.setObjectName("sectionToggle")
+        self._advanced_toggle.setText("Advanced")
+        self._advanced_toggle.setCheckable(True)
+        self._advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._advanced_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self._advanced_toggle.setAutoRaise(True)
+        layout.addWidget(self._advanced_toggle)
+        self._advanced_box = QGroupBox()
+        adv_layout = QVBoxLayout(self._advanced_box)
+        adv_layout.setSpacing(10)
         map_form = QFormLayout()
+        map_form.addRow("Quantizer quality", self._quality)
         self._accent_combo = QComboBox()
         for label, key in (
             ("Primary (default)", "primary"),
@@ -346,14 +499,14 @@ class MainWindow(QMainWindow):
         map_form.addRow("Plasma / KDE accent", self._accent_combo)
         map_form.addRow("Neutral emphasis", self._emphasis_combo)
         map_form.addRow("Application links", self._links_combo)
-        scheme_layout.addLayout(map_form)
+        adv_layout.addLayout(map_form)
 
         self._component_colors_toggle = QCheckBox("Show component color overrides (optional)")
         self._component_colors_toggle.setToolTip(
             "Pin specific KDE roles (panel, launcher, selection, etc.) to palette colours or "
             "a custom pick. Automated mapping still applies everywhere you do not override."
         )
-        scheme_layout.addWidget(self._component_colors_toggle)
+        adv_layout.addWidget(self._component_colors_toggle)
 
         self._component_colors_container = QWidget()
         comp_layout = QVBoxLayout(self._component_colors_container)
@@ -394,15 +547,31 @@ class MainWindow(QMainWindow):
         comp_layout.addWidget(reset_all_comp)
         self._component_colors_container.setVisible(False)
         self._component_colors_toggle.toggled.connect(self._component_colors_container.setVisible)
-        scheme_layout.addWidget(self._component_colors_container)
+        adv_layout.addWidget(self._component_colors_container)
 
         self._plasma_strong_panel_tint = QCheckBox("Strong panel tint (primaryContainer backgrounds)")
         self._plasma_strong_panel_tint.setToolTip(
             "Tints the KDE taskbar / panel background toward the palette primary container colour "
             "so applied colours are more visible than the default neutral surface tones."
         )
-        scheme_layout.addWidget(self._plasma_strong_panel_tint)
+        adv_layout.addWidget(self._plasma_strong_panel_tint)
 
+        self._advanced_box.setVisible(False)
+        self._advanced_toggle.toggled.connect(self._advanced_box.setVisible)
+        self._advanced_toggle.toggled.connect(
+            lambda on: self._advanced_toggle.setArrowType(
+                Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow
+            )
+        )
+        layout.addWidget(self._advanced_box)
+        layout.addStretch(1)
+
+        # ── Troubleshooting tab (built here: settings load needs its widgets) ─
+        self._troubleshoot_page = QWidget()
+        trouble_layout = QVBoxLayout(self._troubleshoot_page)
+        trouble_layout.setSpacing(14)
+        trouble_box = QGroupBox("Panel opacity")
+        trouble_box_layout = QVBoxLayout(trouble_box)
         self._plasma_panel_opacity_combo = QComboBox()
         for label, mode in (
             ("Solid (recommended)", "opaque"),
@@ -421,7 +590,7 @@ class MainWindow(QMainWindow):
         )
         opacity_form = QFormLayout()
         opacity_form.addRow("Panel opacity", self._plasma_panel_opacity_combo)
-        scheme_layout.addLayout(opacity_form)
+        trouble_box_layout.addLayout(opacity_form)
 
         opacity_diag_row = QHBoxLayout()
         self._panel_opacity_diagnose_btn = QPushButton("Diagnose panel opacity")
@@ -441,7 +610,7 @@ class MainWindow(QMainWindow):
         opacity_diag_row.addWidget(self._panel_opacity_diagnose_btn)
         opacity_diag_row.addWidget(self._panel_opacity_repair_btn)
         opacity_diag_row.addStretch(1)
-        scheme_layout.addLayout(opacity_diag_row)
+        trouble_box_layout.addLayout(opacity_diag_row)
 
         plasma_opacity_hint = QLabel(
             "Prefer <b>Solid</b>. Adaptive/Translucent can make a dark Material You panel "
@@ -450,102 +619,28 @@ class MainWindow(QMainWindow):
         )
         plasma_opacity_hint.setWordWrap(True)
         plasma_opacity_hint.setTextFormat(Qt.TextFormat.RichText)
-        scheme_layout.addWidget(plasma_opacity_hint)
+        trouble_box_layout.addWidget(plasma_opacity_hint)
 
-        scheme_box.setLayout(scheme_layout)
-        layout.addWidget(scheme_box)
-
-        self._apply_konsole_scheme = QCheckBox("Theme terminal on apply (Konsole)")
-        self._apply_konsole_scheme.setChecked(True)
-        self._apply_konsole_scheme.setToolTip(
-            "Applies the palette to the terminal chosen on the Terminal tab, using the "
-            "font / opacity / colour choices currently shown there."
+        trouble_layout.addWidget(trouble_box)
+        shell_box = QGroupBox("Plasma shell")
+        shell_layout = QVBoxLayout(shell_box)
+        shell_hint = QLabel(
+            "Colours apply live without restarting Plasma. Only use these if the panel "
+            "looks wrong or the desktop stopped responding."
         )
-        self._apply_konsole_scheme.toggled.connect(self._save_app_settings_from_ui)
-        layout.addWidget(self._apply_konsole_scheme)
-
-        self._dolphin_follow_system = QCheckBox("Point Dolphin at system color scheme")
-        self._dolphin_follow_system.setChecked(True)
-        self._dolphin_follow_system.setToolTip(
-            "Sets ~/.config/dolphinrc [UiSettings] ColorScheme=* so Dolphin follows the "
-            "global Plasma scheme instead of a per-app pin (e.g. MaterialYouDark)."
+        shell_hint.setObjectName("hint")
+        shell_hint.setWordWrap(True)
+        shell_layout.addWidget(shell_hint)
+        trouble_recover = QPushButton("Recover Plasma desktop")
+        trouble_recover.setObjectName("secondary")
+        trouble_recover.setToolTip(
+            "Emergency: stop all PlasmaColorizer Conky panels, disable Conky login autostart, "
+            "stop the wallpaper watcher, and restart plasmashell if it is missing. "
+            "Does not change colour schemes."
         )
-        self._dolphin_follow_system.toggled.connect(self._save_app_settings_from_ui)
-        layout.addWidget(self._dolphin_follow_system)
-
-        self._auto_apply_wallpaper = QCheckBox("Automatically re-apply when wallpaper changes")
-        self._auto_apply_wallpaper.setChecked(True)
-        self._auto_apply_wallpaper.setToolTip(
-            "While PlasmaColorizer is open, poll the Plasma wallpaper every 30s and run "
-            "Generate and apply when it changes (skipped when Override is set)."
-        )
-        self._auto_apply_wallpaper.toggled.connect(self._save_app_settings_from_ui)
-        layout.addWidget(self._auto_apply_wallpaper)
-
-        self._wallpaper_daemon = QCheckBox("Run wallpaper watcher at login (background daemon)")
-        self._wallpaper_daemon.setChecked(False)
-        self._wallpaper_daemon.setToolTip(
-            "Installs ~/.config/autostart/plasmacolorizer-daemon.desktop and polls the "
-            "Plasma wallpaper every few seconds — even when this window is closed."
-        )
-        self._wallpaper_daemon.toggled.connect(self._on_wallpaper_daemon_toggled)
-        layout.addWidget(self._wallpaper_daemon)
-
-        daemon_row = QHBoxLayout()
-        self._daemon_status = QLabel()
-        self._daemon_status.setWordWrap(True)
-        restart_daemon = QPushButton("Restart watcher")
-        restart_daemon.setObjectName("secondary")
-        restart_daemon.clicked.connect(self._on_restart_wallpaper_daemon)
-        daemon_row.addWidget(self._daemon_status, 1)
-        daemon_row.addWidget(restart_daemon)
-        layout.addLayout(daemon_row)
-
-        step_hint = QLabel(
-            "On launch the app <b>autodetects</b> the Plasma wallpaper for the chosen screen and "
-            "<b>previews</b> the palette. Use <b>Detect</b> / <b>Override</b> / <b>Preview palette</b> "
-            "any time to change the image. <b>Apply scheme to Plasma</b> writes files and refreshes KDE — "
-            "or use <b>Generate and apply</b> for one step with the current mapping."
-        )
-        step_hint.setWordWrap(True)
-        step_hint.setTextFormat(Qt.TextFormat.RichText)
-        layout.addWidget(step_hint)
-
-        actions = QHBoxLayout()
-        self._preview_btn = QPushButton("Preview palette")
-        self._preview_btn.setObjectName("secondary")
-        self._preview_btn.setToolTip(
-            "Quantize the wallpaper and build a Material You palette. "
-            "Does not write ~/.config or restart Plasma until you apply."
-        )
-        self._preview_btn.clicked.connect(self._on_preview_palette)
-
-        self._apply_plasma_btn = QPushButton("Apply scheme to Plasma")
-        self._apply_plasma_btn.setObjectName("secondary")
-        self._apply_plasma_btn.setEnabled(False)
-        self._apply_plasma_btn.setToolTip(
-            "Writes the color scheme using the last previewed palette and the "
-            "accent / emphasis / link choices above, then runs the same refresh as Generate."
-        )
-        self._apply_plasma_btn.clicked.connect(self._on_apply_scheme_only)
-
-        self._apply_btn = QPushButton("Generate and apply scheme")
-        self._apply_btn.setToolTip(
-            "Quantizes the image, runs Material You, writes ~/.local/share/color-schemes/PlasmaColorizer.colors, "
-            "merges colors into ~/.config/kdeglobals, then refreshes KWin / PlasmaShell / global accent."
-        )
-        self._apply_btn.clicked.connect(self._on_generate)
-
-        clear_manual = QPushButton("Clear override")
-        clear_manual.setObjectName("secondary")
-        clear_manual.clicked.connect(self._on_clear_override)
-        actions.addWidget(self._preview_btn)
-        actions.addWidget(self._apply_plasma_btn)
-        actions.addWidget(self._apply_btn)
-        actions.addWidget(clear_manual)
-        actions.addStretch(1)
-        layout.addLayout(actions)
-
+        trouble_recover.clicked.connect(self._conky_recover_desktop_clicked)
+        shell_layout.addWidget(trouble_recover, 0, Qt.AlignmentFlag.AlignLeft)
+        trouble_layout.addWidget(shell_box)
         self._restart_plasma = QCheckBox(
             "Restart Plasma shell afterward (optional; brief flicker — can break the desktop)"
         )
@@ -557,9 +652,12 @@ class MainWindow(QMainWindow):
             "plasma-plasmashell.service (--no-respawn) did not recover. "
             "Prefer leaving this unchecked; use Recover Plasma desktop if the shell dies."
         )
-        layout.addWidget(self._restart_plasma)
+        shell_layout.addWidget(self._restart_plasma)
+
+        trouble_layout.addStretch(1)
 
         scroll = QScrollArea()
+        scroll.viewport().setObjectName("scrollViewport")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setWidget(content)
@@ -718,6 +816,7 @@ class MainWindow(QMainWindow):
         self._set_combo_data(self._style_combo, normalize_palette_style(app.palette_style))
         self._swatch_overrides = swatch_overrides_to_tuples(app.palette_swatch_overrides)
         self._manual_path.setText(app.wallpaper_override_path)
+        self._update_override_ui()
         self._contrast_slider.setValue(int(round(app.palette_contrast * 100)))
         self._set_dark_mode_combo(app.dark_mode)
         self._set_combo_data(self._accent_combo, app.scheme_accent)
@@ -727,6 +826,7 @@ class MainWindow(QMainWindow):
         else:
             self._links_combo.setCurrentIndex(0)
         self._restart_plasma.setChecked(app.restart_plasma_after_apply)
+        self._sync_auto_mode_combo()
 
     def _set_dark_mode_combo(self, mode: str) -> None:
         key = (mode or "follow").strip().lower()
@@ -820,18 +920,24 @@ class MainWindow(QMainWindow):
             self._logger.warning("Could not start wallpaper daemon: %s", exc)
 
     def _update_daemon_status_label(self) -> None:
-        if self._wallpaper_daemon.isChecked():
+        mode = self._auto_mode_from_checks()
+        paused = bool(self._manual_path.text().strip())
+        if mode == "off":
+            text = "Colours change only when you click Apply."
+        elif mode == "app":
+            text = "Checks the wallpaper every 30 s while this window is open."
+        else:
             running = wallpaper_daemon.is_daemon_running()
             autostart = wallpaper_daemon.autostart_installed()
-            parts = [
-                "Watcher: running" if running else "Watcher: not running",
-                "autostart on" if autostart else "autostart off",
-            ]
-            if self._manual_path.text().strip():
-                parts.append("paused while Override is set")
-            self._daemon_status.setText(" · ".join(parts))
-        else:
-            self._daemon_status.setText("Background watcher disabled — in-app polling only when open.")
+            text = (
+                ("Background watcher is running" if running else "Background watcher is NOT running")
+                + (" and starts at login." if autostart else "; login autostart is missing.")
+            )
+        if mode != "off" and paused:
+            text += " Paused while a chosen image is set."
+        self._daemon_status.setText(text)
+        if hasattr(self, "_restart_watcher_btn"):
+            self._restart_watcher_btn.setVisible(mode == "always")
 
     def _on_wallpaper_daemon_toggled(self, enabled: bool) -> None:
         self._save_app_settings_from_ui()
@@ -880,6 +986,8 @@ class MainWindow(QMainWindow):
 
     def _clear_swatches(self) -> None:
         """Blank the swatch buttons (no palette yet). Pinned colours are kept."""
+        for lbl in getattr(self, "_swatch_hex_labels", []):
+            lbl.setText("—")
         for btn in self._swatch_buttons:
             btn.setToolTip("")
             btn.setStyleSheet(
@@ -902,8 +1010,10 @@ class MainWindow(QMainWindow):
             )
             btn.setStyleSheet(
                 f"QToolButton {{ background-color: {hx}; border: 2px solid {border}; "
-                "border-radius: 6px; }}"
+                "border-radius: 6px; }"
             )
+        for key, lbl in zip(_SWATCH_KEYS, getattr(self, "_swatch_hex_labels", []), strict=False):
+            lbl.setText(rgb_to_hex(eff.colors.get(key, (40, 40, 48))))
 
     def _refresh_color_previews(self, pal: MaterialPalette | None = None) -> None:
         self._update_palette_swatches(pal)
@@ -949,7 +1059,7 @@ class MainWindow(QMainWindow):
                 border = "#c9a227" if override is not None else "#555"
                 btn.setStyleSheet(
                     f"QToolButton {{ background-color: {hx}; border: 2px solid {border}; "
-                    "border-radius: 6px; }}"
+                    "border-radius: 6px; }"
                 )
                 btn.setToolTip(component_tooltip(comp.id, sections=sections, palette=eff, override=override))
             if reset is not None:
@@ -962,7 +1072,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Component colors",
-                "Preview a palette first, then you can override individual component colours.",
+                "No palette yet — it appears as soon as the wallpaper is detected, or use Choose image….",
             )
             return
         dlg = ComponentColorDialog(
@@ -1005,7 +1115,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Swatches",
-                "Preview a palette first, then you can adjust swatch colors.",
+                "No palette yet — it appears as soon as the wallpaper is detected, or use Choose image….",
             )
             return
         r, g, b = eff.colors.get(key, (128, 128, 128))
@@ -1041,12 +1151,9 @@ class MainWindow(QMainWindow):
         self._append_log("All swatch overrides cleared.")
 
     def _set_color_tab_busy(self, running: bool) -> None:
-        self._preview_btn.setEnabled(not running)
         self._apply_btn.setEnabled(not running)
         if running:
-            self._apply_plasma_btn.setEnabled(False)
-        else:
-            self._apply_plasma_btn.setEnabled(self._last_palette is not None)
+            self._set_apply_status("Working…")
 
     def _append_log(self, msg: str) -> None:
         self._log.append(msg)
@@ -1076,7 +1183,7 @@ class MainWindow(QMainWindow):
             if silent:
                 self._append_log(
                     f"Could not autodetect wallpaper via Plasma DBus ({exc}). "
-                    "Use Detect or set Override, then Preview palette."
+                    "Use Choose image… to pick one."
                 )
             else:
                 QMessageBox.warning(
@@ -1086,18 +1193,6 @@ class MainWindow(QMainWindow):
                     "Set the Override field to an explicit image path and try again.",
                 )
             return None
-
-    def _on_detect_wallpaper(self) -> None:
-        try:
-            path = wp.current_wallpaper_image_path(self._monitor.value())
-            self._path_display.setText(path)
-            self._last_wallpaper_src = path
-            self._last_wallpaper_fingerprint = wallpaper_fingerprint_for_path(path)
-            self._append_log(f"Detected wallpaper file: {path}")
-            self._append_log("Next: Preview palette (recommended) or Generate and apply in one step.")
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Wallpaper", str(exc))
-            self._append_log(f"Detect failed: {exc}")
 
     def _startup_autodetect_preview(self) -> None:
         if self._thread is not None and self._thread.isRunning():
@@ -1143,7 +1238,7 @@ class MainWindow(QMainWindow):
         self._last_wallpaper_src = path
         self._append_log(f"[auto] Wallpaper changed: {path}")
         if not self._auto_apply_wallpaper.isChecked():
-            self._append_log("[auto] Auto-apply disabled — use Generate and apply manually.")
+            self._append_log("[auto] Automatic updates are off — click Apply to use it.")
             return
         if self._thread is not None and self._thread.isRunning():
             self._append_log("[auto] Worker busy — will not queue another apply.")
@@ -1186,6 +1281,7 @@ class MainWindow(QMainWindow):
     def _on_override_path_changed(self) -> None:
         if getattr(self, "_loading_settings", False):
             return
+        self._update_override_ui()
         self._save_app_settings_from_ui()
         self._update_daemon_status_label()
         path = self._manual_path.text().strip()
@@ -1218,30 +1314,106 @@ class MainWindow(QMainWindow):
         self._last_wallpaper_src = rec.src
         self._path_display.setText(rec.src)
         self._last_wallpaper_fingerprint = wallpaper_fingerprint_for_path(rec.src)
-        self._update_palette_swatches(rec.base_palette)
-        self._update_component_color_swatches()
+        self._refresh_color_previews(rec.base_palette)
         self._append_log(f"[watcher] Background watcher applied {rec.src}; swatches updated.")
+        self._set_apply_status(
+            f"Applied by the background watcher at {time.strftime('%H:%M', time.localtime(rec.timestamp))}."
+        )
 
     def _on_palette_option_changed(self, *_args: object) -> None:
+        """Any input to the palette changed: save, then re-preview shortly after."""
         if getattr(self, "_loading_settings", False):
             return
         self._save_app_settings_from_ui()
-        if self._last_palette is None:
-            return  # nothing previewed yet; the next Preview / Generate uses it
+        if not hasattr(self, "_preview_debounce"):
+            self._preview_debounce = QTimer(self)
+            self._preview_debounce.setSingleShot(True)
+            self._preview_debounce.setInterval(300)
+            self._preview_debounce.timeout.connect(self._run_debounced_preview)
+        self._preview_debounce.start()
+
+    def _run_debounced_preview(self) -> None:
         if self._thread is not None and self._thread.isRunning():
+            self._preview_debounce.start()  # try again once the worker is done
             return
         src = self._resolve_wallpaper_path(silent=True)
         if src:
             self._start_preview_palette(src)
 
-    def _on_preview_palette(self) -> None:
-        if self._thread is not None and self._thread.isRunning():
-            self._append_log("Already running.")
+    # --- wallpaper card / apply status / automatic updates -------------------
+
+    def _set_apply_status(self, text: str) -> None:
+        if hasattr(self, "_apply_status"):
+            self._apply_status.setText(text)
+
+    def _update_wallpaper_thumbnail(self, path: str) -> None:
+        pix = QPixmap(path) if path and Path(path).is_file() else QPixmap()
+        if pix.isNull():
+            self._wall_thumb.setPixmap(QPixmap())
+            self._wall_thumb.setText("No image")
             return
-        src = self._resolve_wallpaper_path()
-        if src is None:
+        size = self._wall_thumb.size()
+        scaled = pix.scaled(
+            size,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        x = max(0, (scaled.width() - size.width()) // 2)
+        y = max(0, (scaled.height() - size.height()) // 2)
+        self._wall_thumb.setPixmap(scaled.copy(x, y, size.width(), size.height()))
+
+    def _update_override_ui(self) -> None:
+        override = self._manual_path.text().strip()
+        self._use_plasma_btn.setEnabled(bool(override))
+        if override:
+            self._override_note.setText(
+                f"Using a chosen image ({Path(override).name}). "
+                "Automatic updates are paused until you switch back to the Plasma wallpaper."
+            )
+        else:
+            self._override_note.setText("Following the Plasma wallpaper.")
+
+    def _on_choose_override_image(self) -> None:
+        start = self._manual_path.text().strip() or self._path_display.text().strip()
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose an image",
+            str(Path(start).parent) if start else str(Path.home() / "Pictures"),
+            "Images (*.png *.jpg *.jpeg *.webp *.avif *.bmp *.jxl)",
+        )
+        if not path:
             return
-        self._start_preview_palette(src)
+        self._manual_path.setText(path)
+        self._on_override_path_changed()
+        self._update_override_ui()
+        self._on_palette_option_changed()
+
+    def _on_use_plasma_wallpaper(self) -> None:
+        self._on_clear_override()
+        self._update_override_ui()
+        self._on_palette_option_changed()
+
+    def _auto_mode_from_checks(self) -> str:
+        if not self._auto_apply_wallpaper.isChecked():
+            return "off"
+        return "always" if self._wallpaper_daemon.isChecked() else "app"
+
+    def _sync_auto_mode_combo(self) -> None:
+        mode = self._auto_mode_from_checks()
+        self._auto_mode_combo.blockSignals(True)
+        self._set_combo_data(self._auto_mode_combo, mode)
+        self._auto_mode_combo.blockSignals(False)
+
+    def _on_auto_mode_changed(self, *_args: object) -> None:
+        if getattr(self, "_loading_settings", False):
+            return
+        mode = str(self._auto_mode_combo.currentData() or "off")
+        # Drive the underlying checkboxes; their own handlers save settings and
+        # start / stop the background watcher.
+        self._auto_apply_wallpaper.setChecked(mode != "off")
+        self._wallpaper_daemon.setChecked(mode == "always")
+        self._sync_wallpaper_watchers()
+        self._update_daemon_status_label()
 
     def _on_preview_worker_finished(self, mpl_obj: object) -> None:
         pal = mpl_obj
@@ -1249,76 +1421,18 @@ class MainWindow(QMainWindow):
             self._append_log("Preview finished with unexpected payload.")
             return
         self._last_palette = pal
-        self._update_palette_swatches(pal)
-        self._update_component_color_swatches()
+        self._refresh_color_previews(pal)
         pri = pal.colors.get("primary", (0, 0, 0))
         self._append_log(
             f"Preview ready: primary={rgb_to_hex(pri)}, dark={pal.is_dark}. "
-            "Adjust accent / emphasis / links above, then Apply scheme to Plasma."
+            "Click Apply to use it."
         )
+        self._set_apply_status("Preview ready — click Apply to use these colours.")
         if self._swatch_overrides:
             self._append_log(
                 f"{len(self._swatch_overrides)} pinned swatch colour(s) stay on top "
                 "(gold border) — right-click a swatch or Reset swatches to unpin."
             )
-
-    def _on_apply_scheme_only(self) -> None:
-        if self._thread is not None and self._thread.isRunning():
-            self._append_log("Already running.")
-            return
-        if self._last_palette is None:
-            QMessageBox.information(
-                self,
-                "PlasmaColorizer",
-                "Preview a palette first (or use Generate and apply), then you can apply with custom mapping.",
-            )
-            return
-        src = self._path_display.text().strip()
-        if not src or not Path(src).is_file():
-            src = self._last_wallpaper_src
-        if not src or not Path(src).is_file():
-            QMessageBox.warning(self, "PlasmaColorizer", "No wallpaper image path — use Detect or set Override.")
-            return
-
-        self._set_color_tab_busy(True)
-        self._save_app_settings_from_ui()
-        self._save_terminal_settings_for_apply()
-        self._append_log("Applying palette to Plasma files (respecting mapping choices)…")
-
-        busy = QProgressDialog(self)
-        busy.setWindowTitle("PlasmaColorizer")
-        busy.setLabelText("Writing color scheme and updating KDE configuration…")
-        busy.setRange(0, 0)
-        busy.setMinimumDuration(0)
-        busy.setModal(False)
-        busy.setCancelButton(None)
-        busy.setMinimumWidth(440)
-        busy.show()
-        self._busy = busy
-
-        assert self._last_palette is not None
-        pal_apply = merge_palette_color_overrides(self._last_palette, self._swatch_overrides)
-
-        thread = QThread(self)
-        worker = ApplyPaletteWorker(
-            src_path=src,
-            palette=pal_apply,
-            choices=self._scheme_choices(),
-            app_settings=self._app_settings_from_ui(),
-            base_palette=self._last_palette,
-            restart_plasma=self._restart_plasma.isChecked(),
-        )
-        self._thread = thread
-        self._worker = worker
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progress.connect(self._append_log, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
-        worker.failed.connect(self._on_worker_failed, Qt.ConnectionType.QueuedConnection)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(self._on_thread_finished)
-        thread.start()
 
     def _close_busy(self) -> None:
         if self._busy is not None:
@@ -1341,20 +1455,7 @@ class MainWindow(QMainWindow):
         self._save_app_settings_from_ui()
         self._save_terminal_settings_for_apply()
         self._append_log("Generating: quantize, build palette, write .colors, update kdeglobals.")
-
-        busy = QProgressDialog(self)
-        busy.setWindowTitle("PlasmaColorizer")
-        busy.setLabelText(
-            "Computing palette and applying to Plasma.\n"
-            "This usually takes a few seconds; large wallpapers can take longer."
-        )
-        busy.setRange(0, 0)
-        busy.setMinimumDuration(0)
-        busy.setModal(False)  # non-modal: keep the log visible and responsive
-        busy.setCancelButton(None)
-        busy.setMinimumWidth(440)
-        busy.show()
-        self._busy = busy
+        self._set_apply_status("Applying…")
 
         thread = QThread(self)  # parented -> stays alive with MainWindow
         worker = GenerateSchemeWorker(
@@ -1402,13 +1503,14 @@ class MainWindow(QMainWindow):
         base = result.base_palette or result.palette
         self._last_palette = base
         self._path_display.setText(str(result.src))
-        self._update_palette_swatches(base)
+        self._refresh_color_previews(base)
         self._update_component_color_swatches()
         pri = result.palette.colors.get("primary", (0, 0, 0))
         self._append_log(f"Palette ready: primary={rgb_to_hex(pri)}, dark={result.palette.is_dark}")
 
         if not result.apply_ok:
             self._append_log(f"Apply error: {result.apply_error}")
+            self._set_apply_status("Apply failed — see the Log tab.")
             if not self._suppress_apply_dialogs:
                 QMessageBox.warning(
                     self,
@@ -1451,18 +1553,22 @@ class MainWindow(QMainWindow):
         self._sync_wallpaper_watchers()
         self._update_daemon_status_label()
 
+        when = time.strftime("%H:%M")
         if self._suppress_apply_dialogs:
             self._suppress_apply_dialogs = False
             if result.notify_ok:
                 self._append_log("[auto] Palette re-applied for new wallpaper.")
+                self._set_apply_status(f"Re-applied automatically for a new wallpaper at {when}.")
             return
 
         if result.notify_ok:
-            msg = "Color scheme applied. Apps, title bars, the panel and the launcher follow it live."
+            msg = f"Applied at {when}."
             if result.restarted:
-                msg += "\n\nPlasma shell was also restarted."
-            QMessageBox.information(self, "PlasmaColorizer", msg)
+                msg += " Plasma shell was restarted."
+            self._set_apply_status(msg)
+            self.statusBar().showMessage("Colours applied.", 6000)
         else:
+            self._set_apply_status("Saved, but the live refresh failed — see the Log tab.")
             QMessageBox.warning(
                 self,
                 "PlasmaColorizer",
@@ -1474,6 +1580,7 @@ class MainWindow(QMainWindow):
     def _on_worker_failed(self, message: str) -> None:
         self._close_busy()
         self._append_log(f"Error: {message}")
+        self._set_apply_status("Something went wrong — see the Log tab.")
         if self._suppress_apply_dialogs:
             self._suppress_apply_dialogs = False  # automatic re-apply: log only
             return
@@ -1542,7 +1649,7 @@ class MainWindow(QMainWindow):
         term_box.setLayout(term_form)
         root.addWidget(term_box)
 
-        appearance = QGroupBox("Font & transparency")
+        appearance = QGroupBox("Font && transparency")
         appearance_form = QFormLayout()
 
         self._term_font_enabled = QCheckBox("Use a custom font")
@@ -1631,15 +1738,12 @@ class MainWindow(QMainWindow):
         apply_btn = QPushButton("Apply to terminal")
         apply_btn.setToolTip("Write the scheme and reload the selected terminal now.")
         apply_btn.clicked.connect(self._term_apply_clicked)
-        save_btn = QPushButton("Save settings")
-        save_btn.setObjectName("secondary")
-        save_btn.clicked.connect(self._term_save_clicked)
         reset_btn = QPushButton("Reset to defaults")
         reset_btn.setObjectName("secondary")
         reset_btn.clicked.connect(self._term_reset_clicked)
         btn_row.addWidget(apply_btn)
-        btn_row.addWidget(save_btn)
         btn_row.addWidget(reset_btn)
+        # Settings save automatically on change (see _schedule_term_autosave).
         btn_row.addStretch(1)
         root.addLayout(btn_row)
         root.addStretch(1)
@@ -1746,7 +1850,7 @@ class MainWindow(QMainWindow):
             if hexv:
                 btn.setStyleSheet(
                     f"QToolButton {{ background-color: {hexv}; "
-                    "border: 1px solid #555; border-radius: 4px; }}"
+                    "border: 1px solid #555; border-radius: 4px; }"
                 )
                 btn.setToolTip(f"{key}: {hexv}")
             else:
@@ -1781,9 +1885,22 @@ class MainWindow(QMainWindow):
             opacity=self._term_opacity.value() / 100.0,
         )
 
+    def _schedule_term_autosave(self) -> None:
+        if getattr(self, "_loading_settings", False):
+            return
+        if not hasattr(self, "_term_autosave_timer"):
+            self._term_autosave_timer = QTimer(self)
+            self._term_autosave_timer.setSingleShot(True)
+            self._term_autosave_timer.setInterval(500)
+            self._term_autosave_timer.timeout.connect(
+                lambda: save_terminal_settings(self._term_settings_from_fields())
+            )
+        self._term_autosave_timer.start()
+
     def _term_update_preview(self, *_args) -> None:
         if not hasattr(self, "_term_preview"):
             return
+        self._schedule_term_autosave()
         self._refresh_term_color_buttons()
         pal = self._effective_palette()
         if pal is None:
@@ -1838,7 +1955,7 @@ class MainWindow(QMainWindow):
         ok, msg = terminal_backends.apply_terminal_theme(pal, settings)
         self._append_log(f"Terminal apply: {msg}")
         if ok:
-            QMessageBox.information(self, "Terminal", f"Applied.\n{msg}")
+            self.statusBar().showMessage("Terminal colours applied.", 6000)
         else:
             QMessageBox.warning(self, "Terminal", f"Apply reported a problem:\n{msg}")
 
@@ -1846,7 +1963,7 @@ class MainWindow(QMainWindow):
         settings = self._term_settings_from_fields()
         path = save_terminal_settings(settings)
         self._append_log(f"Terminal settings saved to {path}")
-        QMessageBox.information(self, "Terminal", f"Settings saved to:\n{path}")
+        self.statusBar().showMessage(f"Terminal settings saved to {path}", 6000)
 
     def _term_reset_clicked(self) -> None:
         self._term_load_into_fields(TerminalSettings())
@@ -2102,6 +2219,7 @@ class MainWindow(QMainWindow):
         preview_box = QGroupBox("Preview")
         pv_layout = QVBoxLayout()
         scroll = QScrollArea()
+        scroll.viewport().setObjectName("scrollViewport")
         scroll.setWidgetResizable(True)
         self._conky_preview = QTextEdit()
         self._conky_preview.setReadOnly(True)
@@ -2123,10 +2241,24 @@ class MainWindow(QMainWindow):
         box = QGroupBox("Shortcuts widget")
         layout = QVBoxLayout()
 
+        set_form = QFormLayout()
+        self._conky_shortcut_set_combo = QComboBox()
+        for set_id, (label, _field, _defaults) in SHORTCUT_SETS.items():
+            self._conky_shortcut_set_combo.addItem(label, set_id)
+        self._conky_shortcut_set_combo.setToolTip(
+            "Which shortcut list the Shortcuts panel shows. Each list keeps its own "
+            "rows; switching updates a running Shortcuts panel right away."
+        )
+        self._conky_shortcut_set_combo.currentIndexChanged.connect(self._on_conky_shortcut_set_changed)
+        set_form.addRow("Show on panel", self._conky_shortcut_set_combo)
+        layout.addLayout(set_form)
+        # Which set the table currently holds, and unsaved table edits per set.
+        self._conky_shortcut_editing_set = "plasma"
+        self._conky_shortcut_drafts: dict[str, list[ConkyShortcut]] = {}
+
         hint = QLabel(
-            "Rows for the bundled <b>Shortcuts</b> preset. Edit inline, then "
-            "<b>Save shortcuts</b> and restart the preset (or use "
-            "<b>Apply colors to running Conkys</b>) to see changes."
+            "Edit the rows of the list selected above, then <b>Save shortcuts</b>. "
+            "A running Shortcuts panel refreshes automatically."
         )
         hint.setWordWrap(True)
         hint.setTextFormat(Qt.TextFormat.RichText)
@@ -2214,7 +2346,8 @@ class MainWindow(QMainWindow):
         table.setCurrentCell(target, 0)
 
     def _conky_shortcut_reset_defaults(self) -> None:
-        self._shortcuts_into_table(default_conky_shortcuts())
+        set_id = self._conky_shortcut_editing_set
+        self._shortcuts_into_table(SHORTCUT_SETS[set_id][2]())
 
     def _shortcuts_from_table(self) -> list[ConkyShortcut]:
         table = self._conky_shortcuts_table
@@ -2230,19 +2363,51 @@ class MainWindow(QMainWindow):
         return out
 
     def _conky_shortcuts_save_clicked(self) -> None:
+        set_id = self._conky_shortcut_editing_set
         settings = load_conky_settings()
-        settings.conky_shortcuts = self._shortcuts_from_table()
+        settings.set_shortcuts_for(set_id, self._shortcuts_from_table())
+        settings.conky_shortcut_set = set_id
         path = save_conky_settings(settings)
-        self._shortcuts_into_table(settings.conky_shortcuts)
+        self._conky_shortcut_drafts.pop(set_id, None)
+        rows = settings.shortcuts_for(set_id)
+        self._shortcuts_into_table(rows)
         self._append_log(
-            f"Conky shortcuts saved ({len(settings.conky_shortcuts)} entries) to {path}"
+            f"Conky shortcuts ({SHORTCUT_SETS[set_id][0]}) saved: {len(rows)} entries to {path}"
         )
-        QMessageBox.information(
-            self,
-            "Conky",
-            "Shortcuts saved. Restart the Shortcuts preset (or Apply colors to "
-            "running Conkys) to refresh the widget.",
+        self._refresh_shortcuts_panel()
+        self.statusBar().showMessage(f"{SHORTCUT_SETS[set_id][0]} shortcuts saved.", 6000)
+
+    def _on_conky_shortcut_set_changed(self, *_args: object) -> None:
+        """Quick switch: remember table edits, load the other list, show it on the panel."""
+        new_set = normalize_shortcut_set(self._conky_shortcut_set_combo.currentData())
+        old_set = self._conky_shortcut_editing_set
+        if new_set == old_set:
+            return
+        self._conky_shortcut_drafts[old_set] = self._shortcuts_from_table()
+        settings = load_conky_settings()
+        self._conky_shortcut_editing_set = new_set
+        self._shortcuts_into_table(
+            self._conky_shortcut_drafts.get(new_set, settings.shortcuts_for(new_set))
         )
+        settings.conky_shortcut_set = new_set
+        save_conky_settings(settings)
+        self._append_log(f"Shortcuts panel now shows: {SHORTCUT_SETS[new_set][0]}")
+        self._refresh_shortcuts_panel()
+
+    def _refresh_shortcuts_panel(self) -> None:
+        """Re-render + restart the Shortcuts Conky if it is running (background thread)."""
+        if not conky_presets.is_preset_running("shortcuts"):
+            return
+        pal = self._effective_palette()
+        if pal is None:
+            return
+        import threading
+
+        def _work() -> None:
+            ok, msg = conky_presets.start_preset("shortcuts", pal)
+            self._logger.info("Conky [shortcuts] refresh: %s", msg)
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _parse_lat_lon_field(self, text: str) -> tuple[float | None, float | None]:
         t = text.strip()
@@ -2423,7 +2588,12 @@ class MainWindow(QMainWindow):
         self._conky_panel_transparency.blockSignals(False)
         self._conky_panel_transparency_label.setText(f"{transparency_pct}%")
         self._sync_conky_position_combos_from_settings()
-        self._shortcuts_into_table(s.conky_shortcuts)
+        active = normalize_shortcut_set(s.conky_shortcut_set)
+        self._conky_shortcut_editing_set = active
+        self._conky_shortcut_set_combo.blockSignals(True)
+        self._set_combo_data(self._conky_shortcut_set_combo, active)
+        self._conky_shortcut_set_combo.blockSignals(False)
+        self._shortcuts_into_table(s.shortcuts_for(active))
         self._conky_theme_combo.blockSignals(True)
         try:
             for i in range(self._conky_theme_combo.count()):
@@ -2479,6 +2649,18 @@ class MainWindow(QMainWindow):
         s = load_conky_settings()
         s.conky_panel_opacity = max(0.0, min(1.0, 1.0 - value / 100.0))
         save_conky_settings(s)
+        if conky_presets.uses_alpha_window_colour():
+            # Modern Conky: opacity is part of the rendered config, so re-render
+            # and restart running panels — off the UI thread (it takes ~1–2 s).
+            pal = self._effective_palette()
+            if pal is not None:
+                import threading
+
+                def _work() -> None:
+                    for msg in conky_presets.refresh_running_presets(pal):
+                        self._logger.info(msg)
+
+                threading.Thread(target=_work, daemon=True).start()
 
     def _refresh_system_style_lock(self) -> None:
         """When the chosen theme forces a system widget style, lock the user combo to it."""
@@ -2532,7 +2714,7 @@ class MainWindow(QMainWindow):
             self._conky_theme_combo.currentData() or conky_themes.DEFAULT_THEME_ID
         )
         settings.conky_window_mode = str(
-            self._conky_window_mode.currentData() or "desktop"
+            self._conky_window_mode.currentData() or "normal_below"
         )
         settings.conky_preset_positions = {
             pid: str(
@@ -2544,7 +2726,7 @@ class MainWindow(QMainWindow):
         settings.autostart_enabled = bool(self._conky_autostart_check.isChecked())
         path = save_conky_settings(settings)
         self._append_log(f"Conky settings saved to {path}")
-        QMessageBox.information(self, "Conky", f"Settings saved to:\n{path}")
+        self.statusBar().showMessage(f"Conky settings saved to {path}", 6000)
 
     def _refresh_conky_status_labels(self) -> None:
         for pid, lab in self._conky_status_labels.items():
@@ -2680,7 +2862,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(
                 self,
                 "Conky",
-                "Generate a palette on the Colorizer tab first.",
+                "No palette yet — it appears as soon as the wallpaper is detected, or use Choose image….",
             )
             return None
         return pal

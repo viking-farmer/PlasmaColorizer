@@ -54,7 +54,7 @@ QScrollArea {
   border: none;
   background: transparent;
 }
-QLineEdit, QSpinBox, QComboBox {
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
   background: #1c1c26;
   border: 1px solid #343442;
   border-radius: 8px;
@@ -90,6 +90,74 @@ QPushButton#secondary {
 }
 QPushButton#secondary:hover {
   background: #34344a;
+}
+QPushButton#primary {
+  padding: 12px 28px;
+  font-size: 14px;
+}
+QPushButton:disabled, QPushButton#secondary:disabled {
+  background: #22222c;
+  color: #5c5c6c;
+}
+QLabel#hint {
+  color: #a8a8b8;
+}
+QLabel#swatchHex {
+  color: #e8e8ef;
+  font-family: monospace;
+  font-size: 12px;
+}
+QLabel#swatchName {
+  color: #8c8c9c;
+  font-size: 11px;
+}
+QLabel#wallThumb {
+  background: #1c1c26;
+  border: 1px solid #343442;
+  border-radius: 8px;
+  color: #6c6c7c;
+}
+QToolButton#sectionToggle, QToolButton#sectionToggle:checked,
+QToolButton#sectionToggle:hover {
+  color: #e8e8ef;
+  background: transparent;
+  border: none;
+  font-weight: 600;
+  padding: 4px 2px;
+}
+QWidget#scrollContent, QWidget#scrollViewport {
+  background: transparent;
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+  color: #6c6c7c;
+}
+QStatusBar {
+  color: #a8a8b8;
+}
+QCheckBox {
+  spacing: 8px;
+}
+QTableWidget, QTableView {
+  background: #1c1c26;
+  alternate-background-color: #20202b;
+  color: #f2f2f8;
+  gridline-color: #2c2c38;
+  border: 1px solid #343442;
+  border-radius: 8px;
+  selection-background-color: #3d7ec4;
+  selection-color: #ffffff;
+}
+QHeaderView::section {
+  background: #24242e;
+  color: #c8c8d4;
+  border: none;
+  border-bottom: 1px solid #343442;
+  padding: 6px 8px;
+  font-weight: 600;
+}
+QTableCornerButton::section {
+  background: #24242e;
+  border: none;
 }
 QSlider::groove:horizontal {
   height: 8px;

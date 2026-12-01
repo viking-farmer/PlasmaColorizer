@@ -51,15 +51,35 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 - [x] **New find:** saving any Conky setting overwrote the shared `settings.json` and reset all Colorizer settings + the applied-wallpaper marker → now merges
 - [x] Minor: auto re-apply flag can't stick; auto re-apply errors log instead of a modal; closing during an apply waits instead of `terminate()`
 
-## Step 6 — Interface
+## Step 6 — Interface (branch `feat/ui-cleanup`)
 
-- [ ] One primary "Apply" action with auto-preview (replace Preview / Apply scheme / Generate and apply)
-- [ ] Wallpaper thumbnail + hex labels under swatches
-- [ ] Split Colorizer tab: Basic vs Advanced; move panel opacity / diagnostics / restart to a Troubleshooting tab
-- [ ] Single auto-apply setting: Off / While app open / Always (background); show last daemon apply
-- [ ] Override as a file picker + "Use Plasma wallpaper"; show "auto-apply paused"
-- [ ] Clearer labels ("Light/Dark", monitor names, "Theme terminal (<name>)")
-- [ ] Status-bar feedback instead of success pop-ups
-- [ ] Consistent saving (autosave or one Save + unsaved-changes warning)
-- [ ] App stylesheet follows Plasma / generated palette instead of hard-coded dark
-- [ ] Readable chip labels in the component colour dialog
+- [x] One primary **Apply** button; preview updates automatically (300 ms debounce) when image, screen, light/dark, style, contrast or quality change — Preview / Apply scheme / Generate and apply / Clear override / Detect removed
+- [x] Wallpaper card with thumbnail; swatches show hex code + role name
+- [x] Colorizer tab split: Wallpaper → Palette → Apply → Also theme → Automatic updates → **Advanced** (collapsed: quality, accent / emphasis / links, component overrides, strong tint)
+- [x] New **Troubleshooting** tab: panel opacity + diagnose / repair, Recover Plasma desktop, Restart Plasma shell afterward
+- [x] Single automatic-update choice: Off / While open / Always (background); status line explains the current mode and pauses
+- [x] Override is now "Choose image…" (file picker) + "Use Plasma wallpaper"; note shows when updates are paused
+- [x] Clearer labels ("Light / dark: Follow KDE / Dark / Light", "Dolphin follows the system colour scheme", "Theme terminal on apply (<name>)")
+- [x] Inline status + status bar instead of success pop-ups (Apply, terminal apply, Conky / terminal / shortcut saves); floating progress dialog removed
+- [x] Terminal tab saves automatically (Save button removed)
+- [x] Component colour dialog chips readable (black / white label by luminance)
+- [x] **Bug fixes found along the way:** swatch / component / terminal colour buttons had invalid stylesheets (`}}` in non-f-strings); `&` in group titles rendered as "_" ("Font & transparency", "Generated palette & scheme mapping"); `QDoubleSpinBox` unstyled; Terminal preview didn't refresh after a palette preview
+- [ ] App stylesheet still hard-codes a dark skin — follow the Plasma palette (or the generated palette) instead
+- [ ] Conky tab: group presets → appearance → data sources → custom template; collapse shortcuts editor / custom template; autosave instead of Save buttons
+- [ ] Screen index → list of monitor names
+
+## Conky pass (branch `feat/ui-cleanup`)
+
+- [x] Conky ≥ 1.22 (installed: 1.24.2): background alpha now in `own_window_colour = '#AARRGGBB'`; removed `own_window_argb_visual` and deprecated `own_window_argb_value` / `own_window_transparent` no longer written (legacy keys kept for older Conky)
+- [x] Transparency no longer uses whole-window `_NET_WM_WINDOW_OPACITY` on modern Conky — it faded the text and stacked with the ARGB alpha (≈0.67 background); slider change re-renders + restarts running panels in the background
+- [x] System preset "Net" section was always empty unless the NIC was `wlo1` / `wlan0` / `eth0` → built from `/sys/class/net` (Wi-Fi first; skips lo / docker / veth / bridges / VPN)
+- [x] ESV verse: verse numbers and footnote markers turned off ("[1]" clutter)
+- [x] Template header comments were stale ("Uses desktop window type") and one had `{{token}}` eaten by the renderer; unknown template tokens now logged
+- [x] Conky tab Save fell back to the "desktop" window mode (invisible under Plasma Wayland) → `normal_below`
+- [x] **Test isolation bug:** pipeline tests (since step 3) restarted the user's *real* running Conkys and re-rendered them with a one-colour test palette (near-black / empty colours). Every test now gets an isolated HOME (autouse fixture); real panels restored with the actual palette
+- [x] Panels claimed `sticky` but KWin kept them on Desktop 1 only → a one-shot KWin script pins `PlasmaColorizerConky` windows to all desktops after each start
+- [x] Net line "↓/↑" arrows rendered as empty boxes in Xft "sans" → plain "in … · out …"
+- [x] "Invisible panels" diagnosed: Konveyor (scrolling tiler) keeps the focused column at ~full screen, so keep-below panels are always covered; they show on an empty desktop. User chose to keep panels below windows (2026-11-30)
+- [x] Shortcuts widget: two sets — **Plasma (KDE)** (`conky_shortcuts`) and **Konveyor** (`conky_shortcuts_konveyor`, 18 everyday binds) — with a "Show on panel" quick switch on the Conky tab; switching saves and refreshes a running Shortcuts panel; Reset only resets the selected set; unsaved edits survive switching. Shortcuts panel widened 260 → 300 px
+- [x] Tables (shortcut editor) were unstyled — light text on white; now dark like the rest of the app
+- [ ] Weather line starts with an emoji — confirm it renders in Conky (Xft colour-emoji support varies)

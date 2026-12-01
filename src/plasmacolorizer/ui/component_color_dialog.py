@@ -84,9 +84,12 @@ class ComponentColorDialog(QDialog):
             hx = rgb_to_hex(rgb)
             btn.setText(token)
             btn.setToolTip(f"{token}  {hx}")
+            r, g, b = rgb
+            # Relative luminance → black or white label so every chip is readable.
+            text = "#000000" if (0.2126 * r + 0.7152 * g + 0.0722 * b) > 140 else "#ffffff"
             btn.setStyleSheet(
-                f"QToolButton {{ background-color: {hx}; border: 1px solid #555; "
-                "border-radius: 4px; padding: 4px; }}"
+                f"QToolButton {{ background-color: {hx}; color: {text}; "
+                "border: 1px solid #555; border-radius: 4px; padding: 4px; }"
             )
             btn.clicked.connect(lambda checked=False, t=token: self._pick_palette(t))
             grid.addWidget(btn, row, col)
