@@ -24,7 +24,7 @@ def test_main_window_instantiates(
         assert callable(win._load_app_settings_to_ui)
         assert win._apply_konsole_scheme.isChecked()
         assert win._auto_apply_wallpaper.isChecked()
-        assert win._wallpaper_daemon.isChecked()
+        assert not win._wallpaper_daemon.isChecked()
         assert hasattr(win, "_daemon_status")
         # Shortcuts editor is populated with the bundled defaults on first launch.
         assert win._conky_shortcuts_table.rowCount() == 8

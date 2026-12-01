@@ -120,6 +120,9 @@ class MainWindow(QMainWindow):
         self._last_wallpaper_fingerprint: str | None = None
         self._pending_wallpaper_path: str | None = None
         self._suppress_apply_dialogs = False
+        # True while widgets are being built / populated from settings.json.
+        # Widget signals fire during that phase and must not save a half-loaded UI.
+        self._loading_settings = True
 
         # Timers must exist before building tabs: loading app settings toggles the
         # wallpaper-daemon checkbox, which used to call into these before init.
@@ -142,6 +145,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(conky_tab, "Conky")
         tabs.addTab(log_tab, "Log")
         self.setCentralWidget(tabs)
+        self._loading_settings = False
 
         self._append_log(
             "Ready.\n"
@@ -443,7 +447,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._auto_apply_wallpaper)
 
         self._wallpaper_daemon = QCheckBox("Run wallpaper watcher at login (background daemon)")
-        self._wallpaper_daemon.setChecked(True)
+        self._wallpaper_daemon.setChecked(False)
         self._wallpaper_daemon.setToolTip(
             "Installs ~/.config/autostart/plasmacolorizer-daemon.desktop and polls the "
             "Plasma wallpaper every few seconds — even when this window is closed."
@@ -728,9 +732,13 @@ class MainWindow(QMainWindow):
             scheme_emphasis=str(self._emphasis_combo.currentData() or "secondary"),
             scheme_links=self._scheme_links_from_ui(),
             restart_plasma_after_apply=self._restart_plasma.isChecked(),
+            # Owned by the apply pipeline / daemon, never edited in the UI.
+            last_applied_wallpaper_fingerprint=prev.last_applied_wallpaper_fingerprint,
         )
 
     def _save_app_settings_from_ui(self) -> None:
+        if getattr(self, "_loading_settings", False):
+            return
         save_app_settings(self._app_settings_from_ui())
 
     def _sync_wallpaper_watchers(self) -> None:
@@ -1007,11 +1015,8 @@ class MainWindow(QMainWindow):
             self._last_wallpaper_src = manual
             return manual
 
-        existing = self._path_display.text().strip()
-        if existing and Path(existing).is_file():
-            self._last_wallpaper_src = existing
-            return existing
-
+        # No override: always ask Plasma, so a wallpaper change since the last
+        # Detect / Preview is picked up instead of re-applying a stale path.
         try:
             p = wp.current_wallpaper_image_path(self._monitor.value())
             self._last_wallpaper_src = p
