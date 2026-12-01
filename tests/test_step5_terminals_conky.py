@@ -213,3 +213,22 @@ def test_apply_uses_terminal_tab_values_and_label_follows(
         assert saved.terminal_id == "xterm" and saved.opacity == pytest.approx(0.7)
     finally:
         win.close()
+
+
+def test_reload_reports_konsole_dbus_security_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dbus_cli, "list_names", lambda: ["org.kde.konsole-42"])
+    monkeypatch.setattr(dbus_cli, "child_nodes", lambda dest, path: ["1"])
+
+    def call(dest, path, method, *args, **_k):  # noqa: ANN001, ANN002, ANN003
+        if method.endswith(".profile"):
+            return True, "('Profile 1',)"
+        return False, (
+            "GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: "
+            "Security sensitive DBus API is disabled in the settings."
+        )
+
+    monkeypatch.setattr(dbus_cli, "gdbus_call", call)
+    ok, msg = ks.reload_open_konsole_sessions("Profile 1")
+    assert ok  # the scheme was written; Konsole just declines live switching
+    assert "reloaded 0" in msg and "1 session(s) refresh from the rewritten scheme file" in msg
+    assert "failed" not in msg

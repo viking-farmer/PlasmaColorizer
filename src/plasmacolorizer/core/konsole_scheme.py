@@ -387,7 +387,7 @@ def reload_open_konsole_sessions(profile_name: str | None = None) -> tuple[bool,
     services = [n for n in dbus_cli.list_names() if n.startswith("org.kde.konsole")]
     if not services:
         return True, "no open Konsole windows"
-    reloaded = skipped = failed = 0
+    reloaded = skipped = failed = blocked = 0
     for service in services:
         for node in dbus_cli.child_nodes(service, "/Sessions"):
             path = f"/Sessions/{node}"
@@ -397,19 +397,30 @@ def reload_open_konsole_sessions(profile_name: str | None = None) -> tuple[bool,
                 skipped += 1
                 continue
             steps = [alt, profile] if current == profile else [profile]
-            if all(
-                dbus_cli.gdbus_call(
+            for step in steps:
+                ok, out = dbus_cli.gdbus_call(
                     service, path, "org.kde.konsole.Session.setProfile",
                     dbus_cli.gvariant_str(step),
-                )[0]
-                for step in steps
-            ):
-                reloaded += 1
+                )
+                if not ok:
+                    if "AccessDenied" in out:
+                        blocked += 1  # Konsole's own security setting, not an error
+                    else:
+                        failed += 1
+                    break
             else:
-                failed += 1
+                reloaded += 1
     parts = [f"reloaded {reloaded} Konsole session(s)"]
     if skipped:
         parts.append(f"{skipped} on other profiles left alone")
+    if blocked:
+        # Konsole watches its colour-scheme folder and repaints open sessions
+        # when PlasmaColorizer.colorscheme changes (verified on Konsole 26.08),
+        # so the blocked profile toggle is only a belt-and-braces extra.
+        parts.append(
+            f"{blocked} session(s) refresh from the rewritten scheme file "
+            "(Konsole blocks DBus profile switching by default; not needed)"
+        )
     if failed:
         parts.append(f"{failed} failed")
     return failed == 0, ", ".join(parts)

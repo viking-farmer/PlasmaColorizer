@@ -40,7 +40,7 @@ Full-codebase review, 2026-11-30. Tick items as they land; note the branch/commi
 
 ## Step 5 — Terminals / Dolphin / Conky (branch `fix/settings-sync-and-detection`)
 
-- [x] Konsole live reload rewritten (`gdbus`): finds sessions via `/Sessions` child nodes, toggles only sessions on the themed profile (mirror → back), restores sessions stuck on the mirror, reports honestly; old `konsoleprofile` fallback (no-op outside a Konsole tty) removed — **needs live confirmation with an open Konsole window**
+- [x] Konsole live reload rewritten (`gdbus`): finds sessions via `/Sessions` child nodes, toggles only sessions on the themed profile (mirror → back), restores sessions stuck on the mirror, reports honestly; old `konsoleprofile` fallback (no-op outside a Konsole tty) removed. Live test (2026-11-30): Konsole 26.08 refuses `setProfile` with AccessDenied unless Configure Konsole → General → "Enable the security sensitive parts of the DBus API" is on; the app now says so instead of "failed". We do **not** flip that setting automatically (it also allows `runCommand` into terminals). Not needed anyway: Konsole repaints open windows when the `.colorscheme` file changes — confirmed live
 - [x] Konsole: writes `[Desktop Entry] DefaultProfile=` in konsolerc when missing
 - [x] Konsole cursor uses the palette / accent override (`[Cursor Options] UseCustomCursorColor`, `CustomCursorColor`) like the other terminals
 - [x] Alacritty import goes into `[general] import` (or an existing import array) instead of the last TOML table
