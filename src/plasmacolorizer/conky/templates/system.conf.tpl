@@ -3,8 +3,7 @@
 -- Window type and background opacity come from the Conky tab settings.
 
 conky.config = {
-    out_to_wayland = false,
-    out_to_x = true,
+    output_backend = 'x11',
     alignment = '{{conky_alignment}}',
     gap_x = 24,
     gap_y = 48,

@@ -89,7 +89,7 @@ def test_render_normal_below_window_mode(
     )
     assert "own_window_type = 'normal'" in body
     assert "below" in body
-    assert "out_to_x = true" in body
+    assert "output_backend = 'x11'" in body
 
 
 def test_process_is_alive_rejects_zombie(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -44,9 +44,9 @@ def test_render_preset_substitutes_hex(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert "{{python_exec}}" not in body
     assert "{{theme_font_body}}" not in body
     assert "{{theme_title_open}}" not in body
-    # Conky ≥ 1.22: background alpha lives in own_window_colour (#AARRGGBB);
+    # Conky ≥ 1.22: background alpha lives in own_window_color (#AARRGGBB);
     # the removed / deprecated ARGB keys must not be written.
-    assert "own_window_colour = '#bf0f0f14'" in body  # default opacity 0.75 → 0xbf
+    assert "own_window_color = '#bf0f0f14'" in body  # default opacity 0.75 → 0xbf
     assert "own_window_argb" not in body
     assert "own_window_transparent" not in body
     assert "{{" not in body
@@ -54,8 +54,7 @@ def test_render_preset_substitutes_hex(monkeypatch: pytest.MonkeyPatch, tmp_path
     # (``desktop``-type windows sit under plasmashell's wallpaper surface).
     assert "own_window_type = 'normal'" in body
     assert "below" in body
-    assert "out_to_x = true" in body
-    assert "out_to_wayland = false" in body
+    assert "output_backend = 'x11'" in body
     assert "own_window_class = 'PlasmaColorizerConky'" in body
     assert "alignment = 'top_right'" in body
     # default theme = Material Minimal: sans:size=10 body font and hr-1 divider.
@@ -113,14 +112,14 @@ def test_render_system_preset_bar(monkeypatch: pytest.MonkeyPatch, tmp_path) -> 
 
 def test_window_background_modern_conky(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(presets, "conky_version", lambda: (1, 24, 2))
-    assert presets.window_background_lines((15, 15, 20), 1.0) == "    own_window_colour = '#ff0f0f14',"
-    assert presets.window_background_lines((15, 15, 20), 0.0) == "    own_window_colour = '#000f0f14',"
+    assert presets.window_background_lines((15, 15, 20), 1.0) == "    own_window_color = '#ff0f0f14',"
+    assert presets.window_background_lines((15, 15, 20), 0.0) == "    own_window_color = '#000f0f14',"
 
 
 def test_window_background_legacy_conky(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(presets, "conky_version", lambda: (1, 19, 6))
     lines = presets.window_background_lines((15, 15, 20), 0.5)
-    assert "own_window_colour = '0f0f14'" in lines
+    assert "own_window_color = '0f0f14'" in lines
     assert "own_window_argb_visual = true" in lines
     assert "own_window_argb_value = 128" in lines
 

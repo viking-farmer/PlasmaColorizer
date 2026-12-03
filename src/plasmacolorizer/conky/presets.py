@@ -131,7 +131,7 @@ def conky_version() -> tuple[int, int, int] | None:
 
 
 def uses_alpha_window_colour() -> bool:
-    """Conky ≥ 1.22 takes background alpha in ``own_window_colour`` (``#AARRGGBB``).
+    """Conky ≥ 1.25 takes background alpha in ``own_window_color`` (``#AARRGGBB``).
 
     Those versions removed ``own_window_argb_visual`` and deprecated
     ``own_window_argb_value`` / ``own_window_transparent``. Unknown versions are
@@ -150,10 +150,10 @@ def window_background_lines(surface_rgb: tuple[int, int, int], opacity: float) -
     alpha = round(max(0.0, min(1.0, float(opacity))) * 255)
     rgb = rgb_to_hex(surface_rgb).lstrip("#")
     if uses_alpha_window_colour():
-        return f"    own_window_colour = '#{alpha:02x}{rgb}',"
+        return f"    own_window_color = '#{alpha:02x}{rgb}',"
     return (
         "    own_window_transparent = false,\n"
-        f"    own_window_colour = '{rgb}',\n"
+        f"    own_window_color = '{rgb}',\n"
         "    own_window_argb_visual = true,\n"
         f"    own_window_argb_value = {alpha},"
     )

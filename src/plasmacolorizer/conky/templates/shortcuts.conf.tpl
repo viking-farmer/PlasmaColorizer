@@ -5,8 +5,7 @@
 conky.config = {
     -- Force X11/XWayland. Conky 1.22+ may pick Wayland on KDE and leave panels
     -- unmapped or invisible; X11 is the reliable path for PlasmaColorizer.
-    out_to_wayland = false,
-    out_to_x = true,
+    output_backend = 'x11',
     alignment = '{{conky_alignment}}',
     gap_x = 24,
     gap_y = 48,
